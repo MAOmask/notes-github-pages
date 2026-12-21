@@ -260,16 +260,17 @@ function Read-NodeWizard {
                 continue
             }
             Write-Host '  请粘贴 IP:端口:用户名:密码，或 socks5h://用户名:密码@地址:端口'
-            Write-Host '  输入会隐藏。直接回车可返回上一步。'
+            Write-Host '  用户名和密码会明文显示，请勿截屏或共享屏幕。' -ForegroundColor Yellow
+            Write-Host '  核对无误后按回车。留空回车可返回上一步。'
             while ($true) {
-                $secret = Read-Host '  节点信息' -AsSecureString
-                if (-not $secret -or $secret.Length -eq 0) { break }
+                $nodeInput = Read-Host '  节点信息'
+                if ([string]::IsNullOrWhiteSpace($nodeInput)) { break }
                 try {
-                    $proxy = ConvertTo-Proxy ([Net.NetworkCredential]::new('', $secret).Password)
+                    $proxy = ConvertTo-Proxy $nodeInput
                     break
                 } catch {
                     Write-Host '  地址无效。请检查格式和端口（1 到 65535），然后重新粘贴。' -ForegroundColor Yellow
-                } finally { $secret.Dispose() }
+                } finally { $nodeInput = $null }
             }
             if (-not $proxy) { continue }
         }
