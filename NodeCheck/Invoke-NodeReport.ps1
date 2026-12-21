@@ -11,7 +11,7 @@
     检测项：
       IPQuality       出口身份 / 多库地理 / 风险评分 / 流媒体与 AI 解锁
       NetQuality      三网 TCP 延迟 31省×3、BGP 信息、测速（尽力）
-      BackrouteTrace  回程逐跳（仅直连可用）
+      BackrouteTrace  本版未内置回程逐跳，仅保留命令行说明
       Leak            DNS 泄露（bash.ws）、IPv6 支持、WebRTC 泄露（仅本机）
 
     所有临时文件（HTML、截图、浏览器临时配置目录）在结束时删除。
@@ -68,7 +68,7 @@ NodeCheck - 节点 / 本机体检报告生成器（Windows PowerShell 5.1 或 Po
 检测段：
   IPQuality       出口身份 / 多库地理 / 风险评分 / 流媒体与 AI 解锁 / 邮局连通性
   NetQuality      三网 TCP 延迟 31省×3 / BGP 信息 / 测速
-  BackrouteTrace  回程路由（经 SOCKS5 不可用，仅提示）
+  BackrouteTrace  本版未内置回程逐跳，仅保留命令行说明
   Leak            DNS 泄露（bash.ws）/ IPv6 / WebRTC（仅本机）
 
 依赖：
@@ -205,6 +205,35 @@ function Read-MenuChoice {
     }
 }
 
+function Read-CheckSections {
+    Write-Host ''
+    Write-Host '  第 2 步   选择检测项目（可多选，用空格分隔）' -ForegroundColor Cyan
+    Write-Host '  [1] IP 质量    IPQuality    风险评分、流媒体解锁、邮局连通性'
+    Write-Host '  [2] 网络质量   NetQuality   三网延迟、BGP 信息、下载测速'
+    Write-Host '  [3] 泄露检测   Leak         DNS、IPv6，本机可加测 WebRTC'
+    Write-Host '  [4] 完整检测                全选 1 2 3' -ForegroundColor Green
+    Write-Host '  [0] 返回上一步'
+    Write-Host '  本版暂不支持回程追踪（Backroute Trace），完整检测也不包含此项。' -ForegroundColor DarkGray
+    if ($CurlPath) { Write-Host '  选择网络质量时，每份报告的下载测速最多使用约 25 MB 流量。' }
+    while ($true) {
+        $answer = Read-Host '  输入编号，例如 1 2，直接回车默认 1 3'
+        if ($null -eq $answer -or $answer.Trim() -eq '0') { return }
+        $digits = $answer -replace '\s+', ''
+        if (-not $digits) { $digits = '13' }
+        if ($digits -eq '4') { $digits = '123' }
+        if ($digits -notmatch '^[123]+$') {
+            Write-Host '  请选择 1、2、3 中的一项或多项。全选请单独输入 4，返回请单独输入 0。' -ForegroundColor Yellow
+            continue
+        }
+        if ($digits.Contains('1')) { 'IPQuality' }
+        if ($digits.Contains('2')) { 'NetQuality' }
+        if ($digits.Contains('3')) { 'Leak' }
+        return
+    }
+}
+
+$sectionNames = @{ IPQuality = 'IP 质量'; NetQuality = '网络质量'; Leak = '泄露检测' }
+
 function Read-NodeWizard {
     Write-Host ''
     Write-Host '  NodeCheck  |  网络体检' -ForegroundColor Cyan
@@ -244,30 +273,21 @@ function Read-NodeWizard {
             }
             if (-not $proxy) { continue }
         }
-        Write-Host ''
-        Write-Host '  第 2 步   选择检测范围' -ForegroundColor Cyan
-        Write-Host '  [1] 常规检测     IP 质量、流媒体、DNS 和 IPv6（默认）'
-        Write-Host '  [2] 完整检测     加测三网延迟和网络信息'
-        if ($CurlPath) { Write-Host '                   下载测速每份报告最多使用约 25 MB 流量' }
-        Write-Host '  [3] 泄露检测     DNS 和 IPv6，本机有浏览器时加测 WebRTC'
-        Write-Host '  [0] 返回上一步'
-        $scope = Read-MenuChoice '  输入数字，直接回车选 1' @('1','2','3','0') '1'
-        if ($scope -eq '0') { continue }
-        $items = switch ($scope) {
-            '1' { 'IPQuality','Leak' }
-            '2' { 'IPQuality','Leak','NetQuality' }
-            '3' { 'Leak' }
-        }
         $modeName = @{'1'='本机';'2'='节点';'3'='本机和节点对比'}[$choice]
-        $scopeName = @{'1'='常规检测';'2'='完整检测';'3'='泄露检测'}[$scope]
-        Write-Host ''
-        Write-Host "  确认设置  $modeName · $scopeName  $($proxy.Label)" -ForegroundColor Green
-        Write-Host "  报告目录  $OutDir"
-        Write-Host '  检测会访问第三方服务，部分请求由本机直连。分享报告前请遮挡 IP。'
-        $start = Read-MenuChoice '  回车开始，输入 2 重新选择，输入 0 退出' @('0','1','2') '1'
-        if ($start -eq '2') { continue }
-        if ($start -eq '0') { return }
-        return @{ Proxy = $proxy; IncludeLocal = ($choice -ne '2'); Items = $items }
+        while ($true) {
+            $items = @(Read-CheckSections)
+            if (-not $items.Count) { break }
+            $scopeName = ($items | ForEach-Object { $sectionNames[$_] }) -join '、'
+            if ($items.Count -eq 3) { $scopeName = "完整检测（$scopeName）" }
+            Write-Host ''
+            Write-Host "  确认设置  $modeName · $scopeName  $($proxy.Label)" -ForegroundColor Green
+            Write-Host "  报告目录  $OutDir"
+            Write-Host '  检测会访问第三方服务，部分请求由本机直连。分享报告前请遮挡 IP。'
+            $start = Read-MenuChoice '  回车开始，输入 2 重选项目，输入 0 退出' @('0','1','2') '1'
+            if ($start -eq '2') { continue }
+            if ($start -eq '0') { return }
+            return @{ Proxy = $proxy; IncludeLocal = ($choice -ne '2'); Items = $items }
+        }
     }
 }
 
@@ -295,7 +315,7 @@ if (-not (Test-Path -LiteralPath $OutDir -PathType Container)) {
 $OutDir = (Get-Item -LiteralPath $OutDir).FullName
 $MODE = if ($PX -and $Local) { 'compare' } elseif ($PX) { 'node' } else { 'local' }
 
-$allSections = @('IPQuality', 'NetQuality', 'BackrouteTrace', 'Leak')
+$allSections = @('IPQuality', 'NetQuality', 'Leak')
 if (-not $Sections -or $Sections.Count -eq 0) {
     Write-Host ''
     Write-Host (' 模式：' + $(switch ($MODE) { 'local' { '本机' } 'node' { '节点' } 'compare' { '本机 + 节点 对比' } })) -ForegroundColor Cyan
@@ -303,7 +323,6 @@ if (-not $Sections -or $Sections.Count -eq 0) {
     $secLabel = @{
         'IPQuality'      = 'IP 质量检测（地理 / 风险评分 / 流媒体解锁）'
         'NetQuality'     = '网络质量检测（三网延迟 / BGP / 测速）'
-        'BackrouteTrace' = '回程路由追踪（经代理时不可用）'
         'Leak'           = '泄露检测（DNS / WebRTC / IPv6）'
     }
     $Sections = @()
@@ -313,7 +332,6 @@ if (-not $Sections -or $Sections.Count -eq 0) {
         if ($a -match '^(y|yes|1|)$') { $Sections += $s }
     }
     if ($Sections.Count -eq 0) { throw '没有选择任何段。' }
-    if ($MODE -eq 'local') { $Sections = $Sections | Where-Object { $_ -ne 'BackrouteTrace' } }
 } elseif ($Sections -contains 'All') { $Sections = $allSections }
 
 # ---------------- API Key 池（直接在脚本里填） ----------------
@@ -878,6 +896,11 @@ function Risk-Lvl {
 
 function Build-Html {
     param($C)
+    $showIP = $Sections -contains 'IPQuality'
+    $showLeak = $Sections -contains 'Leak'
+    $showNet = $Sections -contains 'NetQuality'
+    $scopeLabel = ($allSections | Where-Object { $_ -in $Sections } | ForEach-Object { $sectionNames[$_] }) -join '、'
+    $ratingLabel = if ($showIP -and $showLeak -and $showNet) { '综合评级' } else { '部分检测 · 估分' }
     $id = $C.id; $shared = $C.shared; $risk = $C.risk; $svc = $C.svc; $postal = $C.postal
     $leak = $C.leak; $ipv6 = $C.ipv6; $grid = $C.grid; $apb = $C.apb; $sp = $C.sp
     $sb = New-Object System.Text.StringBuilder
@@ -922,185 +945,204 @@ function Build-Html {
 
     # ---------- 顶部 ----------
     [void]$sb.Append("<div class='top'><div class='l'><div class='lbl'>Node inspection · 节点体检</div><div class='ip'>$(Esc $C.ip)</div><div class='meta'>$meta</div></div>")
-    [void]$sb.Append("<div class='r'><div class='g'>$(Esc $C.grade)</div><div class='side'><div class='n'>综合评级</div><div class='s'>$(Esc $C.score)</div><div class='m'>纯净 $($C.subs.purity) · 泄露 $($C.subs.leak) · 解锁 $($C.subs.unlock)</div></div></div></div>")
+    [void]$sb.Append("<div class='r'><div class='g'>$(Esc $C.grade)</div><div class='side'><div class='n'>$ratingLabel</div><div class='s'>$(Esc $C.score)</div><div class='m'>$scopeLabel</div></div></div></div>")
 
     # ---------- 摘要条 ----------
     [void]$sb.Append("<div class='strip'>")
-    [void]$sb.Append("<div>共享 <b>$(if ($shared -and $shared.users) { (Esc $shared.users) + ' 人' } else { '—' })</b></div>")
-    [void]$sb.Append("<div>机房 <b>$dcCount/5 库</b></div>")
-    if ($worstName -ne '') {
-        $al = if ($worstLvl.c -eq 'p-r') { " class='alert'" } else { '' }
-        [void]$sb.Append("<div$al>$(Esc $worstName) <b>$([int]$worstScore) $($worstLvl.t)</b></div>")
-    } else { [void]$sb.Append("<div>风险库 <b>—</b></div>") }
-    $al = if ($leak -and $leak.foreign -gt 0) { " class='alert'" } else { '' }
-    [void]$sb.Append("<div$al>DNS <b>$(if ($dnsIps -gt 0) { "$($dnsCountries.Count) 国" } else { '未测' })</b></div>")
-    [void]$sb.Append("<div>25 端口 <b>$(if ($totMail -gt 0) { "$okMail/$totMail" } else { '—' })</b></div>")
-    [void]$sb.Append("<div>三网 <b>$(if ($null -ne $latAvg) { "均 ${latAvg}ms" } else { '—' })</b></div>")
+    if ($showIP) {
+        [void]$sb.Append("<div>共享 <b>$(if ($shared -and $shared.users) { (Esc $shared.users) + ' 人' } else { '—' })</b></div>")
+        [void]$sb.Append("<div>机房 <b>$dcCount/5 库</b></div>")
+        if ($worstName -ne '') {
+            $al = if ($worstLvl.c -eq 'p-r') { " class='alert'" } else { '' }
+            [void]$sb.Append("<div$al>$(Esc $worstName) <b>$([int]$worstScore) $($worstLvl.t)</b></div>")
+        } else { [void]$sb.Append("<div>风险库 <b>—</b></div>") }
+    }
+    if ($showLeak) {
+        $al = if ($leak -and $leak.foreign -gt 0) { " class='alert'" } else { '' }
+        [void]$sb.Append("<div$al>DNS <b>$(if ($dnsIps -gt 0) { "$($dnsCountries.Count) 国" } else { '未测' })</b></div>")
+    }
+    if ($showIP) {
+        [void]$sb.Append("<div>25 端口 <b>$(if ($totMail -gt 0) { "$okMail/$totMail" } else { '—' })</b></div>")
+    }
+    if ($showNet) {
+        [void]$sb.Append("<div>三网 <b>$(if ($null -ne $latAvg) { "均 ${latAvg}ms" } else { '—' })</b></div>")
+    }
     [void]$sb.Append("</div>")
 
     # ---------- 核心区 ----------
-    [void]$sb.Append("<div class='wrap'><div class='core'>")
+    [void]$sb.Append("<div class='wrap'>")
+    if ($showIP) {
+        [void]$sb.Append("<div class='core'>")
 
-    # 归属与身份
-    [void]$sb.Append("<div><div class='h'><b>归属与身份</b><span>多库对照</span></div><div class='kv ident'>")
-    $ident = @(
-        @('使用地', $(if ($id.useCN) { "$($id.useCN) $($id.useCC)" } else { '—' })),
-        @('注册地', $(if ($id.regCN) { "$($id.regCN) $($id.reg)" } elseif ($id.reg) { $id.reg } else { '—' })),
-        @('城市', $(if ($id.city) { $id.city } else { '—' })),
-        @('时区', $(if ($id.tz) { $id.tz } else { '—' })),
-        @('共享人数', $(if ($shared -and $shared.users) { "$($shared.users)$(if ($shared.risk) { ' · ' + $shared.risk } else { '' })" } else { '—' })),
-        @('绑定域名', $(if ($shared -and $shared.domains) { "$($shared.domains) 个" } else { '—' })),
-        @('自治系统', $(if ($id.asnNum) { "AS$($id.asnNum)" } else { '—' })),
-        @('前缀', $(if ($apb -and $apb.asn.route) { $apb.asn.route } else { '—' })),
-        @('组织', $(if ($id.asnOrg) { $id.asnOrg } else { '—' })),
-        @('坐标', $(if ($null -ne $id.lat -and $null -ne $id.lon) { "$([Math]::Round([double]$id.lat,4)),$([Math]::Round([double]$id.lon,4))" } else { '—' }))
-    )
-    foreach ($r in $ident) { [void]$sb.Append("<div><span>$(Esc $r[0])</span><span>$(Esc $r[1])</span></div>") }
-    [void]$sb.Append("</div></div>")
+        # 归属与身份
+        [void]$sb.Append("<div><div class='h'><b>归属与身份</b><span>多库对照</span></div><div class='kv ident'>")
+        $ident = @(
+            @('使用地', $(if ($id.useCN) { "$($id.useCN) $($id.useCC)" } else { '—' })),
+            @('注册地', $(if ($id.regCN) { "$($id.regCN) $($id.reg)" } elseif ($id.reg) { $id.reg } else { '—' })),
+            @('城市', $(if ($id.city) { $id.city } else { '—' })),
+            @('时区', $(if ($id.tz) { $id.tz } else { '—' })),
+            @('共享人数', $(if ($shared -and $shared.users) { "$($shared.users)$(if ($shared.risk) { ' · ' + $shared.risk } else { '' })" } else { '—' })),
+            @('绑定域名', $(if ($shared -and $shared.domains) { "$($shared.domains) 个" } else { '—' })),
+            @('自治系统', $(if ($id.asnNum) { "AS$($id.asnNum)" } else { '—' })),
+            @('前缀', $(if ($apb -and $apb.asn.route) { $apb.asn.route } else { '—' })),
+            @('组织', $(if ($id.asnOrg) { $id.asnOrg } else { '—' })),
+            @('坐标', $(if ($null -ne $id.lat -and $null -ne $id.lon) { "$([Math]::Round([double]$id.lat,4)),$([Math]::Round([double]$id.lon,4))" } else { '—' }))
+        )
+        foreach ($r in $ident) { [void]$sb.Append("<div><span>$(Esc $r[0])</span><span>$(Esc $r[1])</span></div>") }
+        [void]$sb.Append("</div></div>")
 
-    # 风险评分
-    [void]$sb.Append("<div><div class='h'><b>风险评分</b><span>越低越好 · 红＝命中</span></div><table>")
-    [void]$sb.Append("<tr><th style='width:80px'>库</th><th>评分</th><th style='width:36px'>代理</th><th style='width:36px'>VPN</th><th style='width:36px'>机房</th><th style='width:36px'>滥用</th></tr>")
-    if ($risk -and $risk.rows) {
-        foreach ($row in $risk.rows) {
-            $sc = [string]$row.score
-            $pct = 0; $bar = ''
-            if ($sc -match '^\d+(\.\d+)?%?$') {
-                $n = [double]($sc -replace '%', '')
-                $pct = [Math]::Max(3, [Math]::Min(100, $n))
-                $bar = if ($n -lt 20) { '#1E7A3C' } elseif ($n -lt 60) { '#8A5300' } else { '#C2361B' }
-                $scoreCell = "<td class='score'><i style='width:$pct%;background:$bar'></i><span>$(Esc $sc)</span></td>"
-            } else { $scoreCell = "<td class='score'><span class='o'>$(Esc $sc)</span></td>" }
-            $cells = ''
-            foreach ($f in @('proxy', 'vpn', 'dc', 'abuse')) {
-                if ($row[$f] -eq $true) { $cells += "<td class='hit'>是</td>" }
-                elseif ($row[$f] -eq $false) { $cells += "<td class='miss'>否</td>" }
-                else { $cells += "<td class='none'>—</td>" }
-            }
-            [void]$sb.Append("<tr><td>$(Esc $row.n)</td>$scoreCell$cells</tr>")
-        }
-    }
-    [void]$sb.Append("</table></div>")
-
-    # 流媒体与 AI
-    [void]$sb.Append("<div><div class='h'><b>流媒体与 AI</b><span>$unlockCnt/$totalCnt</span></div><div class='svc'>")
-    if ($svc) {
-        foreach ($s in $svc) {
-            $cls = switch ($s.st) { '解锁' { 'p-g' } '受限' { 'p-r' } default { 'p-y' } }
-            $rg = if ($s.rg -and $s.rg -ne '—') { [string]$s.rg } else { '' }
-                        if ($s.st -eq '解锁') {
-                $lab = if ($s.md -and $s.md -notmatch '^[—\-]+$') { [string]$s.md } else { '解锁' }
-                $cls = 'p-g'
-            } else { $lab = [string]$s.st; $cls = 'p-r' }
-            [void]$sb.Append("<div><span class='n'>$(Esc $s.n)</span><span><span class='p $cls'>$(Esc $lab)</span> <span class='r'>$(Esc $rg)</span></span></div>")
-        }
-    }
-    [void]$sb.Append("<div><span class='n' style='color:var(--ink3)'>合计</span><span class='r'>$unlockCnt / $totalCnt</span></div>")
-    [void]$sb.Append("</div></div>")
-
-    # 五库类型判定
-    [void]$sb.Append("<div><div class='h'><b>五库类型判定</b><span></span></div><table>")
-    [void]$sb.Append("<tr><th style='width:48px'>项目</th><th>IPinfo</th><th>ipreg</th><th>ipapi</th><th>IP2Loc</th><th>Abuse</th></tr>")
-    foreach ($pair in @(@('使用', 'usage'), @('公司', 'company'))) {
-        $vals = if ($risk) { $risk.($pair[1]) } else { @() }
-        [void]$sb.Append("<tr><td>$($pair[0])</td>")
-        for ($i = 0; $i -lt 5; $i++) {
-            $v = if ($vals -and $i -lt @($vals).Count) { [string]$vals[$i] } else { '—' }
-            if ($v -match 'Data Center|Web Hosting|Transit') { $v = 'DC' }
-            if (-not $v -or $v -eq '—') { [void]$sb.Append('<td class="none">—</td>') }
-            else {
-                $cl = if ($v -match '家宽') { 'p-g' } else { 'p-y' }
-                [void]$sb.Append("<td><span class='p $cl'>$(Esc $v)</span></td>")
+        # 风险评分
+        [void]$sb.Append("<div><div class='h'><b>风险评分</b><span>越低越好 · 红＝命中</span></div><table>")
+        [void]$sb.Append("<tr><th style='width:80px'>库</th><th>评分</th><th style='width:36px'>代理</th><th style='width:36px'>VPN</th><th style='width:36px'>机房</th><th style='width:36px'>滥用</th></tr>")
+        if ($risk -and $risk.rows) {
+            foreach ($row in $risk.rows) {
+                $sc = [string]$row.score
+                $pct = 0; $bar = ''
+                if ($sc -match '^\d+(\.\d+)?%?$') {
+                    $n = [double]($sc -replace '%', '')
+                    $pct = [Math]::Max(3, [Math]::Min(100, $n))
+                    $bar = if ($n -lt 20) { '#1E7A3C' } elseif ($n -lt 60) { '#8A5300' } else { '#C2361B' }
+                    $scoreCell = "<td class='score'><i style='width:$pct%;background:$bar'></i><span>$(Esc $sc)</span></td>"
+                } else { $scoreCell = "<td class='score'><span class='o'>$(Esc $sc)</span></td>" }
+                $cells = ''
+                foreach ($f in @('proxy', 'vpn', 'dc', 'abuse')) {
+                    if ($row[$f] -eq $true) { $cells += "<td class='hit'>是</td>" }
+                    elseif ($row[$f] -eq $false) { $cells += "<td class='miss'>否</td>" }
+                    else { $cells += "<td class='none'>—</td>" }
+                }
+                [void]$sb.Append("<tr><td>$(Esc $row.n)</td>$scoreCell$cells</tr>")
             }
         }
-        [void]$sb.Append("</tr>")
-    }
-    [void]$sb.Append("</table></div>")
-    [void]$sb.Append("</div>")  # .core
+        [void]$sb.Append("</table></div>")
 
-    # ---------- 邮局 + 泄露 ----------
-    [void]$sb.Append("<div class='row'>")
-    [void]$sb.Append("<div class='card'><div class='h'><b>邮局连通性</b><span>绿=通 红=不通</span></div><div class='mailgrid'>")
-    if ($postal -and $postal.services) {
-        foreach ($s in $postal.services) {
-            $mcls = if ($s.ok) { '' } else { ' class="bad"' }
-            [void]$sb.Append("<div$mcls>$(Esc $s.name)</div>")
+        # 流媒体与 AI
+        [void]$sb.Append("<div><div class='h'><b>流媒体与 AI</b><span>$unlockCnt/$totalCnt</span></div><div class='svc'>")
+        if ($svc) {
+            foreach ($s in $svc) {
+                $cls = switch ($s.st) { '解锁' { 'p-g' } '受限' { 'p-r' } default { 'p-y' } }
+                $rg = if ($s.rg -and $s.rg -ne '—') { [string]$s.rg } else { '' }
+                            if ($s.st -eq '解锁') {
+                    $lab = if ($s.md -and $s.md -notmatch '^[—\-]+$') { [string]$s.md } else { '解锁' }
+                    $cls = 'p-g'
+                } else { $lab = [string]$s.st; $cls = 'p-r' }
+                [void]$sb.Append("<div><span class='n'>$(Esc $s.n)</span><span><span class='p $cls'>$(Esc $lab)</span> <span class='r'>$(Esc $rg)</span></span></div>")
+            }
         }
-    }
-    [void]$sb.Append("</div><div class='kv mail-kv'>")
-    if ($postal) {
-        [void]$sb.Append("<div><span>25 端口</span><span>$(if ($postal.localPort25) { '已占用' } elseif ($okMail -gt 0) { '未阻断' } else { '阻断' }) · $okMail/$totMail</span></div>")
-        if ($postal.dnsbl) {
-            [void]$sb.Append("<div><span>DNSBL $($postal.dnsbl.total) 库</span><span>$($postal.dnsbl.clean) 正常 · <span style='color:var(--red)'>$($postal.dnsbl.other) 标记</span> · <span style='color:var(--red)'>$($postal.dnsbl.listed) 黑名单</span></span></div>")
-        }
-    } else { [void]$sb.Append("<div><span>邮局</span><span class='o'>未测</span></div>") }
-    [void]$sb.Append("</div></div>")
+        [void]$sb.Append("<div><span class='n' style='color:var(--ink3)'>合计</span><span class='r'>$unlockCnt / $totalCnt</span></div>")
+        [void]$sb.Append("</div></div>")
 
-    # 泄露检测
-    [void]$sb.Append("<div class='card'><div class='h'><b>泄露检测</b><span>DNS 按国家去重</span></div><div class='leak'><div class='leakbox'>")
-    if ($leak) {
-        $tag = switch ($leak.verdict) {
-            'leak' { "<span class='tag t-bad'>异地 $($leak.foreign)</span>" }
-            'public' { "<span class='tag t-warn'>公共 DNS</span>" }
-            'safe' { "<span class='tag t-ok'>未泄露</span>" }
-            default { "<span class='tag t-warn'>未测</span>" }
-        }
-        [void]$sb.Append("<div class='lp'><span class='n'>DNS（去重 $($dnsCountries.Count) 国 / $dnsIps IP）</span>$tag</div>")
-    } else { [void]$sb.Append("<div class='lp'><span class='n'>DNS</span><span class='tag t-warn'>未测</span></div>") }
-    if ($C.mode -eq 'node' -and $C.proxyUsed) {
-        [void]$sb.Append("<div class='lp'><span class='n'>WebRTC</span><span class='tag t-warn'>不适用</span></div>")
-    } elseif ($C.wr) {
-        $wtag = if ($C.wr.verdict -eq 'No Leak') { "<span class='tag t-ok'>未泄露</span>" } else { "<span class='tag t-bad'>有泄露</span>" }
-        [void]$sb.Append("<div class='lp'><span class='n'>WebRTC</span>$wtag</div>")
-    } else { [void]$sb.Append("<div class='lp'><span class='n'>WebRTC</span><span class='tag t-warn'>未测</span></div>") }
-    $v6tag = if ($ipv6) { "<span class='tag t-ok'>$(Esc $ipv6)</span>" } else { "<span class='tag t-bad'>无</span>" }
-    [void]$sb.Append("<div class='lp'><span class='n'>IPv6 出口</span>$v6tag</div>")
-    [void]$sb.Append("</div>")
-
-    if ($leak -and @($leak.resolvers).Count -gt 0) {
-        [void]$sb.Append("<div class='dnslist'><div class='dr hd'><div>解析器 / 国家</div><div>数量</div><div>ASN</div><div>判定</div></div>")
-        $groups = @($leak.resolvers | Group-Object { "$($_.country_name)|$($_.shortAsn)" })
-        $shown = 0
-        foreach ($g in $groups) {
-            if ($shown -ge 12) { break }
-            $first = $g.Group[0]
-            $o = ($first.ip -split '\.')
-            $mask = if ($o.Count -eq 4) { "$($o[0]).$($o[1]).$($o[2]).x" } else { [string]$first.ip }
-            $judge = if ($first.isPublic) { "<div class='k' style='color:var(--green)'>公共</div>" }
-            elseif ($first.foreign) { "<div class='k' style='color:var(--red)'>异地</div>" }
-            else { "<div class='k' style='color:var(--green)'>同源</div>" }
-            [void]$sb.Append("<div class='dr'><div class='c'>$mask · $(Esc $first.country_name)</div><div>$($g.Count)</div><div class='a'>$(Esc $first.shortAsn)</div>$judge</div>")
-            $shown++
-        }
-        [void]$sb.Append("</div>")
-    }
-    [void]$sb.Append("</div></div></div>")  # .leak .card .row
-
-    # ---------- 风险因子 ----------
-    [void]$sb.Append("<div class='card factor'><div class='h'><b>风险因子矩阵</b><span>红格＝命中 · 无＝该库无此项数据</span></div><table>")
-    if ($risk -and $risk.matrix) {
-        $keys = @($risk.matrix.Keys)
-        [void]$sb.Append("<tr><th style='width:52px'>项目</th>")
-        foreach ($k in $keys) { [void]$sb.Append("<th>$(Esc $k)</th>") }
-        [void]$sb.Append("</tr>")
-        $fdef = @(@('地区', 'cc', 'raw'), @('代理', 'proxy', 'bool'), @('Tor', 'tor', 'bool'), @('VPN', 'vpn', 'bool'), @('服务器', 'dc', 'bool'), @('滥用', 'abuse', 'bool'), @('机器人', 'bot', 'bool'))
-        foreach ($f in $fdef) {
-            [void]$sb.Append("<tr><td>$($f[0])</td>")
-            foreach ($k in $keys) {
-                $v = $risk.matrix[$k][$f[1]]
-                if ($f[2] -eq 'raw') {
-                    if ($v) { [void]$sb.Append("<td>[$([string]$v)]</td>") } else { [void]$sb.Append('<td class="none">无</td>') }
-                } else {
-                    if ($v -eq $true) { [void]$sb.Append('<td class="hit">是</td>') }
-                    elseif ($v -eq $false) { [void]$sb.Append('<td class="miss">否</td>') }
-                    else { [void]$sb.Append('<td class="none">无</td>') }
+        # 五库类型判定
+        [void]$sb.Append("<div><div class='h'><b>五库类型判定</b><span></span></div><table>")
+        [void]$sb.Append("<tr><th style='width:48px'>项目</th><th>IPinfo</th><th>ipreg</th><th>ipapi</th><th>IP2Loc</th><th>Abuse</th></tr>")
+        foreach ($pair in @(@('使用', 'usage'), @('公司', 'company'))) {
+            $vals = if ($risk) { $risk.($pair[1]) } else { @() }
+            [void]$sb.Append("<tr><td>$($pair[0])</td>")
+            for ($i = 0; $i -lt 5; $i++) {
+                $v = if ($vals -and $i -lt @($vals).Count) { [string]$vals[$i] } else { '—' }
+                if ($v -match 'Data Center|Web Hosting|Transit') { $v = 'DC' }
+                if (-not $v -or $v -eq '—') { [void]$sb.Append('<td class="none">—</td>') }
+                else {
+                    $cl = if ($v -match '家宽') { 'p-g' } else { 'p-y' }
+                    [void]$sb.Append("<td><span class='p $cl'>$(Esc $v)</span></td>")
                 }
             }
             [void]$sb.Append("</tr>")
         }
+        [void]$sb.Append("</table></div>")
+        [void]$sb.Append("</div>")  # .core
     }
-    [void]$sb.Append("</table></div>")
 
+    # ---------- 邮局 + 泄露 ----------
+    if ($showIP -and $showLeak) { [void]$sb.Append("<div class='row'>") }
+    if ($showIP) {
+        [void]$sb.Append("<div class='card'><div class='h'><b>邮局连通性</b><span>绿=通 红=不通</span></div><div class='mailgrid'>")
+        if ($postal -and $postal.services) {
+            foreach ($s in $postal.services) {
+                $mcls = if ($s.ok) { '' } else { ' class="bad"' }
+                [void]$sb.Append("<div$mcls>$(Esc $s.name)</div>")
+            }
+        }
+        [void]$sb.Append("</div><div class='kv mail-kv'>")
+        if ($postal) {
+            [void]$sb.Append("<div><span>25 端口</span><span>$(if ($postal.localPort25) { '已占用' } elseif ($okMail -gt 0) { '未阻断' } else { '阻断' }) · $okMail/$totMail</span></div>")
+            if ($postal.dnsbl) {
+                [void]$sb.Append("<div><span>DNSBL $($postal.dnsbl.total) 库</span><span>$($postal.dnsbl.clean) 正常 · <span style='color:var(--red)'>$($postal.dnsbl.other) 标记</span> · <span style='color:var(--red)'>$($postal.dnsbl.listed) 黑名单</span></span></div>")
+            }
+        } else { [void]$sb.Append("<div><span>邮局</span><span class='o'>未测</span></div>") }
+        [void]$sb.Append("</div></div>")
+
+    }
+
+    # 泄露检测
+    if ($showLeak) {
+        [void]$sb.Append("<div class='card'><div class='h'><b>泄露检测</b><span>DNS 按国家去重</span></div><div class='leak'><div class='leakbox'>")
+        if ($leak) {
+            $tag = switch ($leak.verdict) {
+                'leak' { "<span class='tag t-bad'>异地 $($leak.foreign)</span>" }
+                'public' { "<span class='tag t-warn'>公共 DNS</span>" }
+                'safe' { "<span class='tag t-ok'>未泄露</span>" }
+                default { "<span class='tag t-warn'>未测</span>" }
+            }
+            [void]$sb.Append("<div class='lp'><span class='n'>DNS（去重 $($dnsCountries.Count) 国 / $dnsIps IP）</span>$tag</div>")
+        } else { [void]$sb.Append("<div class='lp'><span class='n'>DNS</span><span class='tag t-warn'>未测</span></div>") }
+        if ($C.mode -eq 'node' -and $C.proxyUsed) {
+            [void]$sb.Append("<div class='lp'><span class='n'>WebRTC</span><span class='tag t-warn'>不适用</span></div>")
+        } elseif ($C.wr) {
+            $wtag = if ($C.wr.verdict -eq 'No Leak') { "<span class='tag t-ok'>未泄露</span>" } else { "<span class='tag t-bad'>有泄露</span>" }
+            [void]$sb.Append("<div class='lp'><span class='n'>WebRTC</span>$wtag</div>")
+        } else { [void]$sb.Append("<div class='lp'><span class='n'>WebRTC</span><span class='tag t-warn'>未测</span></div>") }
+        $v6tag = if ($ipv6) { "<span class='tag t-ok'>$(Esc $ipv6)</span>" } else { "<span class='tag t-bad'>无</span>" }
+        [void]$sb.Append("<div class='lp'><span class='n'>IPv6 出口</span>$v6tag</div>")
+        [void]$sb.Append("</div>")
+
+        if ($leak -and @($leak.resolvers).Count -gt 0) {
+            [void]$sb.Append("<div class='dnslist'><div class='dr hd'><div>解析器 / 国家</div><div>数量</div><div>ASN</div><div>判定</div></div>")
+            $groups = @($leak.resolvers | Group-Object { "$($_.country_name)|$($_.shortAsn)" })
+            $shown = 0
+            foreach ($g in $groups) {
+                if ($shown -ge 12) { break }
+                $first = $g.Group[0]
+                $o = ($first.ip -split '\.')
+                $mask = if ($o.Count -eq 4) { "$($o[0]).$($o[1]).$($o[2]).x" } else { [string]$first.ip }
+                $judge = if ($first.isPublic) { "<div class='k' style='color:var(--green)'>公共</div>" }
+                elseif ($first.foreign) { "<div class='k' style='color:var(--red)'>异地</div>" }
+                else { "<div class='k' style='color:var(--green)'>同源</div>" }
+                [void]$sb.Append("<div class='dr'><div class='c'>$mask · $(Esc $first.country_name)</div><div>$($g.Count)</div><div class='a'>$(Esc $first.shortAsn)</div>$judge</div>")
+                $shown++
+            }
+            [void]$sb.Append("</div>")
+        }
+        [void]$sb.Append("</div></div>")  # .leak .card
+    }
+    if ($showIP -and $showLeak) { [void]$sb.Append("</div>") }
+
+    # ---------- 风险因子 ----------
+    if ($showIP) {
+        [void]$sb.Append("<div class='card factor'><div class='h'><b>风险因子矩阵</b><span>红格＝命中 · 无＝该库无此项数据</span></div><table>")
+        if ($risk -and $risk.matrix) {
+            $keys = @($risk.matrix.Keys)
+            [void]$sb.Append("<tr><th style='width:52px'>项目</th>")
+            foreach ($k in $keys) { [void]$sb.Append("<th>$(Esc $k)</th>") }
+            [void]$sb.Append("</tr>")
+            $fdef = @(@('地区', 'cc', 'raw'), @('代理', 'proxy', 'bool'), @('Tor', 'tor', 'bool'), @('VPN', 'vpn', 'bool'), @('服务器', 'dc', 'bool'), @('滥用', 'abuse', 'bool'), @('机器人', 'bot', 'bool'))
+            foreach ($f in $fdef) {
+                [void]$sb.Append("<tr><td>$($f[0])</td>")
+                foreach ($k in $keys) {
+                    $v = $risk.matrix[$k][$f[1]]
+                    if ($f[2] -eq 'raw') {
+                        if ($v) { [void]$sb.Append("<td>[$([string]$v)]</td>") } else { [void]$sb.Append('<td class="none">无</td>') }
+                    } else {
+                        if ($v -eq $true) { [void]$sb.Append('<td class="hit">是</td>') }
+                        elseif ($v -eq $false) { [void]$sb.Append('<td class="miss">否</td>') }
+                        else { [void]$sb.Append('<td class="none">无</td>') }
+                    }
+                }
+                [void]$sb.Append("</tr>")
+            }
+        }
+        [void]$sb.Append("</table></div>")
+
+    }
     # ---------- 三网延迟 ----------
     if ($grid) {
         [void]$sb.Append("<div class='card'><div class='h'><b>中国大陆访问速度</b><span>省 均值 / 电信 联通 移动 · ms</span></div><div class='lat'>")
@@ -1416,14 +1458,9 @@ function Write-NetReport {
             Write-Host $line
         }
     }
-    Write-Host '五、三网回程路由（NextTrace API）'
-    foreach ($r in @('北京', '上海', '广州')) { foreach ($p in @('TCP', 'UDP')) { Write-Host ('{0}{1}：电信   NoData->NoData || 联通   NoData->NoData || 移动   NoData->NoData' -f $r, $p) } }
-    Write-Host '六、国内测速   发送  延迟    接收  延迟||单位：Mbps ms  发送  延迟    接收  延迟'
-    Write-Host '                        -             -||                        -             -'
-    Write-Host '                        -             -||                        -             -'
-    Write-Host '                        -             -||                        -             -'
-    Write-Host '七、国际互连   延迟 发送 重传 接收 重传||单位：ms Mbps  延迟 发送 重传 接收 重传'
-    if ($Speed -and $Speed.downMbps -gt 0) { Write-Host ('本机下载（Cloudflare）：{0} Mbps' -f $Speed.downMbps) }
+    Write-Host '五、下载测速（Cloudflare）'
+    if ($Speed -and $Speed.downMbps -gt 0) { Write-Host ('下载速度  {0} Mbps' -f $Speed.downMbps) }
+    else { Write-Host '没有可用的测速结果。' }
     Write-Host ('=' * 80)
     Write-Host '今日网络检测量：-；总检测量：-。感谢使用xy系列脚本！'
     Write-Host ''
@@ -1452,9 +1489,7 @@ function Write-BackrouteReport {
     Write-Host ''
     Write-Host ('=' * 80) -ForegroundColor Cyan
     Write-Host '                              未检测回程路由' -ForegroundColor Cyan
-    Write-Host '                              （NextTrace 需 ICMP/raw socket，'
-    Write-Host '                                经 SOCKS5 代理不可用；'
-    Write-Host '                                回程数据请见上方 NetQuality 第五节）'
+    Write-Host '                     当前 Windows 版未内置逐跳回程检测。'
     Write-Host ('=' * 80) -ForegroundColor Cyan
     Write-Host ''
 }
@@ -1598,10 +1633,10 @@ function Build-Context {
         $postal = Test-Postal -ip $id.ip -Proxy $Proxy
         Step '邮局检测'
         $svc = Get-Streaming -Proxy $Proxy -useCC $(if ($id.useCC) { $id.useCC } else { $id.country })
+        $shared = Get-SharedUsers -Proxy $Proxy -ip $id.ip
         Step '流媒体解锁'
         Write-IPReport -Id $id -Risk $risk -Svc $svc -Postal $postal -Shared $shared
     }
-    $shared = Get-SharedUsers -Proxy $Proxy -ip $id.ip
     if ($Sections -contains 'Leak') {
         $leak = Get-DnsLeak -Proxy $Proxy -exitAsnNum $id.asnNum
         Step 'DNS 泄露'
