@@ -193,6 +193,36 @@ function ConvertTo-Proxy {
         Label = "$($m.Groups['h'].Value):$($m.Groups['port'].Value)"; Mode = 'node' }
 }
 
+# 仅用于展示，网络请求和节点认证始终使用原始值。
+function Format-PrivateAddress {
+    param([string]$Address)
+    if ([string]::IsNullOrWhiteSpace($Address)) { return '—' }
+    $ipValue = $null
+    if (-not [Net.IPAddress]::TryParse($Address.Trim(), [ref]$ipValue)) { return '***' }
+    if ($ipValue.IsIPv4MappedToIPv6) { $ipValue = $ipValue.MapToIPv4() }
+    $bytes = $ipValue.GetAddressBytes()
+    if ($bytes.Length -eq 4) { return ('{0}.{1}.*.*' -f $bytes[0], $bytes[1]) }
+    $first = 256 * $bytes[0] + $bytes[1]
+    $second = 256 * $bytes[2] + $bytes[3]
+    return ('{0:x}:{1:x}:*:*:*:*:*:*' -f $first, $second)
+}
+
+function Format-PrivateEndpoint {
+    param($Proxy)
+    if (-not $Proxy) { return '' }
+    $portText = [string]$Proxy.Port
+    $portMask = if ($portText.Length -ge 4) {
+        $portText.Substring(0, 2) + ('*' * ($portText.Length - 2))
+    } else { '*' * $portText.Length }
+    return ('{0}:{1}' -f (Format-PrivateAddress $Proxy.Host), $portMask)
+}
+
+function Format-PrivatePrefix {
+    param([string]$Route)
+    if ($Route -notmatch '^([^/]+)/([0-9]{1,3})$') { return '—' }
+    return ('{0}/{1}' -f (Format-PrivateAddress $Matches[1]), $Matches[2])
+}
+
 function Read-MenuChoice {
     param([string]$Prompt, [string[]]$Options, [string]$Default)
     while ($true) {
@@ -281,9 +311,9 @@ function Read-NodeWizard {
             $scopeName = ($items | ForEach-Object { $sectionNames[$_] }) -join '、'
             if ($items.Count -eq 3) { $scopeName = "完整检测（$scopeName）" }
             Write-Host ''
-            Write-Host "  确认设置  $modeName · $scopeName  $($proxy.Label)" -ForegroundColor Green
+            Write-Host "  确认设置  $modeName · $scopeName  $(Format-PrivateEndpoint $proxy)" -ForegroundColor Green
             Write-Host "  报告目录  $OutDir"
-            Write-Host '  检测会访问第三方服务，部分请求由本机直连。分享报告前请遮挡 IP。'
+            Write-Host '  检测会访问第三方服务，部分请求由本机直连。报告已隐藏部分 IP，分享前请检查位置等信息。'
             $start = Read-MenuChoice '  回车开始，输入 2 重选项目，输入 0 退出' @('0','1','2') '1'
             if ($start -eq '2') { continue }
             if ($start -eq '0') { return }
@@ -985,7 +1015,7 @@ function Build-Html {
             @('共享人数', $(if ($shared -and $shared.users) { "$($shared.users)$(if ($shared.risk) { ' · ' + $shared.risk } else { '' })" } else { '—' })),
             @('绑定域名', $(if ($shared -and $shared.domains) { "$($shared.domains) 个" } else { '—' })),
             @('自治系统', $(if ($id.asnNum) { "AS$($id.asnNum)" } else { '—' })),
-            @('前缀', $(if ($apb -and $apb.asn.route) { $apb.asn.route } else { '—' })),
+            @('前缀', (Format-PrivatePrefix $apb.asn.route)),
             @('组织', $(if ($id.asnOrg) { $id.asnOrg } else { '—' })),
             @('坐标', $(if ($null -ne $id.lat -and $null -ne $id.lon) { "$([Math]::Round([double]$id.lat,4)),$([Math]::Round([double]$id.lon,4))" } else { '—' }))
         )
@@ -1092,7 +1122,7 @@ function Build-Html {
             $wtag = if ($C.wr.verdict -eq 'No Leak') { "<span class='tag t-ok'>未泄露</span>" } else { "<span class='tag t-bad'>有泄露</span>" }
             [void]$sb.Append("<div class='lp'><span class='n'>WebRTC</span>$wtag</div>")
         } else { [void]$sb.Append("<div class='lp'><span class='n'>WebRTC</span><span class='tag t-warn'>未测</span></div>") }
-        $v6tag = if ($ipv6) { "<span class='tag t-ok'>$(Esc $ipv6)</span>" } else { "<span class='tag t-bad'>无</span>" }
+        $v6tag = if ($ipv6) { "<span class='tag t-ok'>$(Format-PrivateAddress $ipv6)</span>" } else { "<span class='tag t-bad'>无</span>" }
         [void]$sb.Append("<div class='lp'><span class='n'>IPv6 出口</span>$v6tag</div>")
         [void]$sb.Append("</div>")
 
@@ -1103,8 +1133,7 @@ function Build-Html {
             foreach ($g in $groups) {
                 if ($shown -ge 12) { break }
                 $first = $g.Group[0]
-                $o = ($first.ip -split '\.')
-                $mask = if ($o.Count -eq 4) { "$($o[0]).$($o[1]).$($o[2]).x" } else { [string]$first.ip }
+                $mask = Format-PrivateAddress $first.ip
                 $judge = if ($first.isPublic) { "<div class='k' style='color:var(--green)'>公共</div>" }
                 elseif ($first.foreign) { "<div class='k' style='color:var(--red)'>异地</div>" }
                 else { "<div class='k' style='color:var(--green)'>同源</div>" }
@@ -1169,7 +1198,7 @@ function Build-Html {
     if ($apb -or $sp) { [void]$sb.Append("<div class='row2'>") }
     if ($apb) {
         $pfxLen = ''
-        if ($apb.asn.route) { $pfxLen = ($apb.asn.route -split '/')[-1] }
+        if ($apb.asn.route -match '/([0-9]{1,3})$') { $pfxLen = $Matches[1] }
         [void]$sb.Append("<div class='card'><div class='h'><b>BGP 信息</b><span>RIR / ipapi.is</span></div><div class='kv'>")
         $rows = @(
             @('注册信息', ("{0}, AS{1} {2}, Prefix/{3}" -f $apb.rir, $apb.asn.asn, $apb.asn.org, $pfxLen)),
@@ -1324,10 +1353,10 @@ function KV {
 }
 function Write-IPReport {
     param($Id, $Risk, $Svc, $Postal, $Shared)
-    $short = (($Id.ip -split '\.')[0..1] -join '.')
+    $short = Format-PrivateAddress $Id.ip
     Write-Host ''
     Write-Host ('#' * 72) -ForegroundColor DarkCyan
-    Write-Host ('        ' + 'IP质量体检报告：' + $short + '.*.*') -ForegroundColor Cyan
+    Write-Host ('        ' + 'IP质量体检报告：' + $short) -ForegroundColor Cyan
     Write-Host '                    https://github.com/xykt/IPQuality' -ForegroundColor DarkGray
     Write-Host '                bash <(curl -sL https://Check.Place) -I' -ForegroundColor DarkGray
     Write-Host ('        报告时间：{0} CST  脚本版本：v2026-12-12' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) -ForegroundColor DarkGray
@@ -1419,10 +1448,10 @@ function Write-IPReport {
 }
 function Write-NetReport {
     param($Id, $Grid, $Bgp, $Speed)
-    $short = (($Id.ip -split '\.')[0..1] -join '.')
+    $short = Format-PrivateAddress $Id.ip
     Write-Host ''
     Write-Host ('*' * 72) -ForegroundColor Cyan
-    Write-Host ('                       网络质量体检报告：{0}.*.*' -f $short) -ForegroundColor Cyan
+    Write-Host ('                       网络质量体检报告：{0}' -f $short) -ForegroundColor Cyan
     Write-Host '                    https://github.com/xykt/NetQuality' -ForegroundColor Cyan
     Write-Host '                bash <(curl -sL https://Check.Place) -N' -ForegroundColor Cyan
     Write-Host ('        报告时间：{0} CST  脚本版本：v2026-12-12' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) -ForegroundColor Cyan
@@ -1430,7 +1459,7 @@ function Write-NetReport {
     Write-Host '一、BGP信息（BGP.TOOLS & HE.NET）'
     if ($Bgp) {
         $pfx = ''
-        if ($Bgp.asn.route) { $pfx = ($Bgp.asn.route -split '/')[-1] }
+        if ($Bgp.asn.route -match '/([0-9]{1,3})$') { $pfx = $Matches[1] }
         Write-Host ('注册信息：          {0}, AS{1} {2}, Prefix/{3}' -f $Bgp.rir, $Bgp.asn.asn, $Bgp.asn.org, $pfx)
         Write-Host ('注册/修改日期：     ' + $(if ($Bgp.asn.created -or $Bgp.asn.updated) { '{0} / {1}' -f $Bgp.asn.created, $Bgp.asn.updated } else { '—' }))
         Write-Host ('地区：              ' + $(if ($Bgp.location.country_code) { '[{0}]{1}' -f $Bgp.location.country_code, $Bgp.location.country } else { '—' }))
@@ -1476,12 +1505,12 @@ function Write-LeakReport {
     if ($Leak) {
         $v = switch ($Leak.verdict) { 'safe' { '未泄露' } 'leak' { '疑似泄露' } 'public' { '公共 DNS' } default { '未测到' } }
         Write-Host ('DNS 泄露：{0}（解析器 {1} 个）' -f $v, @($Leak.resolvers).Count)
-        $rk = 0; foreach ($r in $Leak.resolvers) { if ($rk -ge 6) { break }; Write-Host ('   {0}  {1}  {2}' -f $r.ip, $r.country_name, $r.asn); $rk++ }; if (@($Leak.resolvers).Count -gt 6) { Write-Host ('   … 共 {0} 个' -f @($Leak.resolvers).Count) }
+        $rk = 0; foreach ($r in $Leak.resolvers) { if ($rk -ge 6) { break }; Write-Host ('   {0}  {1}  {2}' -f (Format-PrivateAddress $r.ip), $r.country_name, $r.asn); $rk++ }; if (@($Leak.resolvers).Count -gt 6) { Write-Host ('   … 共 {0} 个' -f @($Leak.resolvers).Count) }
     } else { Write-Host 'DNS 泄露：未测到' }
-    if ($WebRTC) { Write-Host ('WebRTC ：{0}（Remote {1} / Local {2}）' -f $WebRTC.verdict, $WebRTC.remote, $WebRTC.local) }
+    if ($WebRTC) { Write-Host ('WebRTC ：{0}（Remote {1} / Local {2}）' -f $WebRTC.verdict, (Format-PrivateAddress $WebRTC.remote), (Format-PrivateAddress $WebRTC.local)) }
     elseif ($IsLocal) { Write-Host 'WebRTC ：未测到（无浏览器或页面失败）' }
     else { Write-Host 'WebRTC ：不适用（经代理走 UDP 会绕过代理，不测）' }
-    Write-Host ('IPv6   ：{0}' -f $(if ($Ipv6) { $Ipv6 } else { '无 IPv6 出口' }))
+    Write-Host ('IPv6   ：{0}' -f $(if ($Ipv6) { Format-PrivateAddress $Ipv6 } else { '无 IPv6 出口' }))
     Write-Host ('=' * 72)
     Write-Host ''
 }
@@ -1614,7 +1643,7 @@ function Build-Context {
     Step '基础信息'
     $ip = $id.ip
     $ctx = [ordered]@{
-        mode = $kind; ip = $id.ip; asn = $id.asn; org = $id.org
+        mode = $kind; ip = (Format-PrivateAddress $id.ip); asn = $id.asn; org = $id.org
         city = "$(if ($id.city) { $id.city } else { '—' })$(if ($id.country) { ' · ' + $id.country } else { '' })"
         asnShort = $(if ($id.asnNum) { "AS$($id.asnNum)" } else { '—' })
         orgShort = $(if ($id.asnOrg) { $id.asnOrg } else { '—' })
