@@ -12,7 +12,7 @@
       IPQuality       出口身份 / 多库地理 / 风险评分 / 流媒体与 AI 解锁
       NetQuality      三网 TCP 延迟 31省×3、BGP 信息、测速（尽力）
       BackrouteTrace  本版未内置回程逐跳，仅保留命令行说明
-      Leak            DNS 泄露（bash.ws）、IPv6 支持、WebRTC 泄露（仅本机）
+      Leak            DNS 泄露（bash.ws）、WebRTC 泄露（仅本机）
 
     所有临时文件（HTML、截图、浏览器临时配置目录）在结束时删除。
 
@@ -34,6 +34,7 @@ param(
     [string]$KeyFile,
     [switch]$Wizard,
     [switch]$NoDownload,
+    [ValidateSet('IPv4','IPv6','Both')][string]$AddressFamily,
     [Alias('h')][switch]$Help
 )
 
@@ -47,7 +48,8 @@ NodeCheck - 节点 / 本机体检报告生成器（Windows PowerShell 5.1 或 Po
   .\Invoke-NodeReport.ps1 -Node 1.2.3.4:8080:u:p       节点模式（SOCKS5，格式 ip:port:user:pass）
   .\Invoke-NodeReport.ps1 -Node socks5h://u:p@1.2.3.4:8080
   .\Invoke-NodeReport.ps1 -Node 1.2.3.4:8080:u:p -Local   本机 + 节点 对比
-  .\Invoke-NodeReport.ps1 -Sections All                跳过交互，检测全部段
+  .\Invoke-NodeReport.ps1 -Sections All                跳过交互，检测全部可用出口
+  .\Invoke-NodeReport.ps1 -Sections All -AddressFamily IPv6
   .\Invoke-NodeReport.ps1 -h                           显示本帮助
 
 参数：
@@ -56,6 +58,7 @@ NodeCheck - 节点 / 本机体检报告生成器（Windows PowerShell 5.1 或 Po
   -Sections <names>   检测段，逗号分隔：IPQuality,NetQuality,BackrouteTrace,Leak,All
                       不给则交互式逐项询问
   -Wizard             打开中文向导，可搭配 -OutDir
+  -AddressFamily      IPv4、IPv6 或 Both。向导在双栈时询问，非交互默认检测全部可用出口。
   -NoDownload         缺少 curl 时只使用本机兼容模式，不下载便携组件
   -OutDir <dir>       输出目录，向导默认在桌面，命令行模式默认当前目录
   -NoImage            不截图，只跑检测并打印文本报告
@@ -69,7 +72,7 @@ NodeCheck - 节点 / 本机体检报告生成器（Windows PowerShell 5.1 或 Po
   IPQuality       出口身份 / 多库地理 / 风险评分 / 流媒体与 AI 解锁 / 邮局连通性
   NetQuality      三网 TCP 延迟 31省×3 / BGP 信息 / 测速
   BackrouteTrace  本版未内置回程逐跳，仅保留命令行说明
-  Leak            DNS 泄露（bash.ws）/ IPv6 / WebRTC（仅本机）
+  Leak            DNS 泄露（bash.ws）/ WebRTC（仅本机）
 
 依赖：
   Windows PowerShell 5.1 或 PowerShell 7。节点和测速需要 curl.exe。
@@ -77,7 +80,7 @@ NodeCheck - 节点 / 本机体检报告生成器（Windows PowerShell 5.1 或 Po
   脚本可以单独运行，个人 API Key 请使用 -KeyFile 单独加载。
 
 输出：
-  nodeck-<local|node>-<时间戳>.png（或 .html）
+  nodeck-<local|node>-<ipv4|ipv6>-<时间戳>.png（或 .html），每个出口单独保存
 "@ -ForegroundColor Cyan
     return
 }
@@ -240,7 +243,7 @@ function Read-CheckSections {
     Write-Host '  第 2 步   选择检测项目（可多选，用空格分隔）' -ForegroundColor Cyan
     Write-Host '  [1] IP 质量    IPQuality    风险评分、流媒体解锁、邮局连通性'
     Write-Host '  [2] 网络质量   NetQuality   三网延迟、BGP 信息、下载测速'
-    Write-Host '  [3] 泄露检测   Leak         DNS、IPv6，本机可加测 WebRTC'
+    Write-Host '  [3] 泄露检测   Leak         DNS，本机可加测 WebRTC'
     Write-Host '  [4] 完整检测                全选 1 2 3' -ForegroundColor Green
     Write-Host '  [0] 返回上一步'
     Write-Host '  本版暂不支持回程追踪（Backroute Trace），完整检测也不包含此项。' -ForegroundColor DarkGray
@@ -314,7 +317,7 @@ function Read-NodeWizard {
             Write-Host "  确认设置  $modeName · $scopeName  $(Format-PrivateEndpoint $proxy)" -ForegroundColor Green
             Write-Host "  报告目录  $OutDir"
             Write-Host '  检测会访问第三方服务，部分请求由本机直连。报告已隐藏部分 IP，分享前请检查位置等信息。'
-            $start = Read-MenuChoice '  回车开始，输入 2 重选项目，输入 0 退出' @('0','1','2') '1'
+            $start = Read-MenuChoice '  回车查询可用出口，输入 2 重选项目，输入 0 退出' @('0','1','2') '1'
             if ($start -eq '2') { continue }
             if ($start -eq '0') { return }
             return @{ Proxy = $proxy; IncludeLocal = ($choice -ne '2'); Items = $items }
@@ -354,7 +357,7 @@ if (-not $Sections -or $Sections.Count -eq 0) {
     $secLabel = @{
         'IPQuality'      = 'IP 质量检测（地理 / 风险评分 / 流媒体解锁）'
         'NetQuality'     = '网络质量检测（三网延迟 / BGP / 测速）'
-        'Leak'           = '泄露检测（DNS / WebRTC / IPv6）'
+        'Leak'           = '泄露检测（DNS / WebRTC）'
     }
     $Sections = @()
     foreach ($s in $allSections) {
@@ -413,7 +416,12 @@ function Set-KeyBad {
 
 # ---------------- HTTP ----------------
 function Invoke-NodeCurl {
-    param([string[]]$Arguments, $Proxy)
+    param([string[]]$Arguments, $Proxy, [string]$Family)
+    # SOCKS5h 的目标域名由代理解析。对代理入口指定 -6 可能切断 IPv4 入口。
+    if (-not $Proxy -and $Family) {
+        if ($Family -eq 'IPv4') { $Arguments += '--ipv4' }
+        elseif ($Family -eq 'IPv6') { $Arguments += '--ipv6' }
+    }
     if (-not $Proxy) { return & $CurlPath -q @Arguments 2>$null }
     if ($Proxy.Scheme -eq 'socks5h') { $Arguments += @('--socks5-hostname', $Proxy.Label) }
     elseif ($Proxy.Scheme -eq 'socks5') { $Arguments += @('--socks5', $Proxy.Label) }
@@ -427,7 +435,7 @@ function Invoke-NodeCurl {
 }
 
 function Invoke-Curl {
-    param([string]$Url, $Proxy, [switch]$NoFollow, [switch]$PlainUA, [int]$Timeout = 0, [hashtable]$Headers)
+    param([string]$Url, $Proxy, [switch]$NoFollow, [switch]$PlainUA, [int]$Timeout = 0, [hashtable]$Headers, [string]$Family)
     if (-not $Timeout) { $Timeout = $TimeoutSec }
     $agent = if ($PlainUA -or $Url -match 'ipinfo\.check\.place|bash\.ws') { 'curl/8.13.0' } else { $UA }
     if (-not $CurlPath) {
@@ -445,7 +453,7 @@ function Invoke-Curl {
     if (-not $NoFollow) { $a += '-L' }
     if ($Headers) { foreach ($h in $Headers.Keys) { $a += @('-H', ("{0}: {1}" -f $h, $Headers[$h])) } }
     $a += $Url
-    $o = Invoke-NodeCurl -Arguments $a -Proxy $Proxy
+    $o = Invoke-NodeCurl -Arguments $a -Proxy $Proxy -Family $Family
     if ($null -eq $o) { return $null }
     $s = ($o -join "`n")
     if ([string]::IsNullOrWhiteSpace($s)) { return $null }
@@ -513,20 +521,51 @@ $PROVS = @(
     @{c='xz';s='西藏'},@{c='sn';s='陕西'},@{c='gs';s='甘肃'},@{c='qh';s='青海'},@{c='nx';s='宁夏'},@{c='xj';s='新疆'}
 )
 
+function Read-AddressFamilies {
+    Write-Host '  选择要检测的出口（每个出口单独生成报告）' -ForegroundColor Cyan
+    Write-Host '  [1] IPv4    [2] IPv6    [3] 全选    [0] 退出'
+    while ($true) {
+        $answer = Read-Host '  输入编号，可用空格多选，例如 1 2，回车全选'
+        if ($null -eq $answer) { return }
+        $digits = $answer -replace '\s+', ''
+        if ($digits -eq '0') { return }
+        if (-not $digits -or $digits -eq '3') { $digits = '12' }
+        if ($digits -match '^[12]+$') {
+            if ($digits.Contains('1')) { 'IPv4' }
+            if ($digits.Contains('2')) { 'IPv6' }
+            return
+        }
+        Write-Host '  请输入 1、2、1 2，或单独输入 3 全选、0 退出。' -ForegroundColor Yellow
+    }
+}
+
+function Get-ExitAddress {
+    param($Proxy, [ValidateSet('IPv4','IPv6')][string]$Family)
+    $url = if ($Family -eq 'IPv4') { 'https://api.ipify.org' } else { 'https://api6.ipify.org' }
+    $expected = if ($Family -eq 'IPv4') { 'InterNetwork' } else { 'InterNetworkV6' }
+    foreach ($endpoint in @($url, 'https://www.cloudflare.com/cdn-cgi/trace')) {
+        try {
+            $raw = Invoke-Curl -Url $endpoint -Proxy $Proxy -Family $Family -Timeout ([Math]::Min(5, $TimeoutSec))
+            if (-not $raw) { continue }
+            if ($endpoint -ne $url) {
+                if ($raw -notmatch '(?m)^ip=([^\r\n]+)') { continue }
+                $raw = $Matches[1]
+            }
+            $value = $raw.Trim()
+            if ($value -notmatch '^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$' -and $value -notmatch ':') { continue }
+            $parsed = $null
+            if (-not [Net.IPAddress]::TryParse($value, [ref]$parsed)) { continue }
+            if ($parsed.IsIPv4MappedToIPv6) { $parsed = $parsed.MapToIPv4() }
+            if ($parsed.AddressFamily.ToString() -eq $expected -and
+                -not [Net.IPAddress]::IsLoopback($parsed) -and -not $parsed.IsIPv6LinkLocal -and
+                $parsed.ToString() -notin @('0.0.0.0','::')) { return $parsed.ToString() }
+        } catch { continue }
+    }
+    return $null
+}
+
 function Get-Identity {
-    param($Proxy)
-    $ip = $null
-    foreach ($try in 1..3) {
-        $tr = Invoke-Curl 'https://www.cloudflare.com/cdn-cgi/trace' -Proxy $Proxy -Timeout 12
-        if ($tr) { $m = [regex]::Match($tr, '(?m)^ip=(.+)$'); if ($m.Success) { $ip = $m.Groups[1].Value.Trim() } }
-        if (-not $ip) { $r = Invoke-Curl 'https://api.ipify.org' -Proxy $Proxy -Timeout 12; if ($r) { $ip = $r.Trim() } }
-        if ($ip) { break }
-        Start-Sleep -Milliseconds 500
-    }
-    if (-not $ip) {
-        if ($Proxy) { throw '未能获取节点 IP，请检查节点地址、账号和密码。' }
-        throw '未能获取本机出口 IP，请检查网络连接后重试。'
-    }
+    param($Proxy, [string]$ip)
     $o = [ordered]@{ ip = $ip; asn = ''; asnNum = ''; asnOrg = ''; city = ''; country = ''; countryCode = ''; tz = ''; useCC = ''; useCN = ''; reg = ''; regCN = ''; lat = $null; lon = $null }
 
     $w = Get-JsonC "https://ipwho.is/$ip" -Proxy $Proxy -Timeout 15
@@ -617,13 +656,10 @@ function Get-Risk {
     $ir = Get-JsonC "$API/$ip`?db=ipregistry" -Proxy $Proxy -NoFollow
     if (-not $ir) {
         $key = Next-Key 'ipregistry'
-        if (-not $key) {
-            $key = 'sb69ksjcajfs4c'
-            $homeHtml = Invoke-Curl 'https://ipregistry.co' -Proxy $Proxy -Timeout 12
-            if ($homeHtml -and $homeHtml -match 'apiKey="([a-zA-Z0-9]+)"') { $key = $Matches[1] }
+        if ($key) {
+            $ir = Get-JsonC "https://api.ipregistry.co/${ip}?hostname=true&key=$key" -Proxy $Proxy -Timeout 15
+            if (-not $ir) { Set-KeyBad 'ipregistry' $key }
         }
-        $ir = Get-JsonC "https://api.ipregistry.co/${ip}?hostname=true&key=$key" -Proxy $Proxy -Timeout 15
-        if (-not $ir) { Set-KeyBad 'ipregistry' $key }
     }
     # 风险因子矩阵（8 库，字段缺失填 $null）
     $mx = [ordered]@{}
@@ -663,47 +699,47 @@ function Map-Type {
 }
 
 function Get-Streaming {
-    param($Proxy, [string]$useCC)
+    param($Proxy, [string]$useCC, [string]$Family)
     $svc = @()
-    $t = Invoke-Curl 'https://www.tiktok.com/' -Proxy $Proxy
+    $t = Invoke-Curl 'https://www.tiktok.com/' -Proxy $Proxy -Family $Family
     $rg = if ($t) { ([regex]::Match($t, '"region":"([A-Z]{2})"')).Groups[1].Value } else { '' }
     $svc += @{ n = 'TikTok'; st = $(if ($t) { '解锁' } else { '失败' }); rg = $(if ($rg) { $rg } else { '—' }); md = $(if ($rg -and $rg -eq $useCC) { '原生' } elseif ($rg) { '代理' } else { '—' }) }
 
-    $t = Invoke-Curl 'https://www.youtube.com/premium' -Proxy $Proxy
+    $t = Invoke-Curl 'https://www.youtube.com/premium' -Proxy $Proxy -Family $Family
     $gl = if ($t) { ([regex]::Match($t, '"GL":"([A-Z]{2})"')).Groups[1].Value } else { '' }
     $svc += @{ n = 'YouTube'; st = $(if ($t) { '解锁' } else { '失败' }); rg = $(if ($gl) { $gl } else { '—' }); md = $(if ($gl -and $gl -eq $useCC) { '原生' } elseif ($gl) { '代理' } else { '—' }) }
 
-    $t = Invoke-Curl 'https://chatgpt.com/cdn-cgi/trace' -Proxy $Proxy
+    $t = Invoke-Curl 'https://chatgpt.com/cdn-cgi/trace' -Proxy $Proxy -Family $Family
     $loc = if ($t) { ([regex]::Match($t, '(?m)^loc=(.+)$')).Groups[1].Value } else { '' }
     $svc += @{ n = 'ChatGPT'; st = $(if ($loc) { '解锁' } else { '失败' }); rg = $(if ($loc) { $loc } else { '—' }); md = $(if ($loc -and $loc -eq $useCC) { '原生' } elseif ($loc) { '代理' } else { '—' }) }
 
-    $t = Invoke-Curl 'https://www.disneyplus.com/' -Proxy $Proxy
+    $t = Invoke-Curl 'https://www.disneyplus.com/' -Proxy $Proxy -Family $Family
     $dreg = ''
     if ($t) { $m2 = [regex]::Match($t, '/([a-z]{2})-[a-z]{2}/'); if ($m2.Success) { $dreg = $m2.Groups[1].Value.ToUpper() } }
     $svc += @{ n = 'Disney+'; st = $(if ($t) { '解锁' } else { '失败' }); rg = $(if ($dreg) { $dreg } else { '—' }); md = $(if ($dreg -and $dreg -eq $useCC) { '原生' } elseif ($dreg) { '代理' } else { '—' }) }
 
-    $t = Invoke-Curl 'https://www.primevideo.com/' -Proxy $Proxy
+    $t = Invoke-Curl 'https://www.primevideo.com/' -Proxy $Proxy -Family $Family
     $pv = if ($t) { ([regex]::Match($t, '"currentTerritory":"([A-Z]{2})"')).Groups[1].Value } else { '' }
     $svc += @{ n = 'Amazon PV'; st = $(if ($t) { '解锁' } else { '失败' }); rg = $(if ($pv) { $pv } else { '—' }); md = $(if ($pv -and $pv -eq $useCC) { '原生' } elseif ($pv) { '代理' } else { '—' }) }
 
-    $t = Invoke-Curl 'https://www.reddit.com/' -Proxy $Proxy
+    $t = Invoke-Curl 'https://www.reddit.com/' -Proxy $Proxy -Family $Family
     $blocked = ($t -and $t -match 'blocked|whoa there|Access Denied')
     $svc += @{ n = 'Reddit'; st = $(if ($blocked) { '受限' } elseif ($t) { '解锁' } else { '失败' }); rg = $(if ($t -and -not $blocked) { $useCC } else { '—' }); md = $(if ($t -and -not $blocked) { '原生' } else { '—' }) }
 
-    $t = Invoke-Curl 'https://www.netflix.com/title/81215567' -Proxy $Proxy
+    $t = Invoke-Curl 'https://www.netflix.com/title/81215567' -Proxy $Proxy -Family $Family
     $nfBlocked = ($t -and $t -match 'not available in your country|Not Available|Oh no!')
     $svc += @{ n = 'Netflix'; st = $(if ($nfBlocked) { '受限' } elseif ($t) { '解锁' } else { '失败' }); rg = $(if ($t -and -not $nfBlocked) { $useCC } else { '—' }); md = $(if ($t -and -not $nfBlocked) { '原生' } else { '—' }) }
     return $svc
 }
 
 function Get-DnsLeak {
-    param($Proxy, [string]$exitAsnNum)
+    param($Proxy, [string]$exitAsnNum, [string]$Family)
     $id = Get-Random -Minimum 10000000 -Maximum 99999999
     $null = Invoke-Curl "https://bash.ws/dnsleak/test/$id" -Timeout 20
     $rnd = New-Object Random
     for ($i = 0; $i -lt 15; $i++) {
         $n = $rnd.Next(1000000000, 2147483647)
-        $null = Invoke-Curl "https://$n.$id.bash.ws/css/z.css" -Proxy $Proxy -Timeout 4
+        $null = Invoke-Curl "https://$n.$id.bash.ws/css/z.css" -Proxy $Proxy -Timeout 4 -Family $Family
     }
     $j = $null
     foreach ($wait in @(3, 4, 5)) {
@@ -733,12 +769,6 @@ function Get-DnsLeak {
         else { $verdict = 'safe' }
     }
     return [pscustomobject]@{ resolvers = $list; verdict = $verdict; foreign = $foreign; pubCount = $pubCount; sameCount = $sameCount }
-}
-function Get-Ipv6 {
-    param($Proxy)
-    $r = Invoke-Curl 'https://api6.ipify.org' -Proxy $Proxy -Timeout 12
-    if ($r -and $r -match ':') { return $r.Trim() }
-    return $null
 }
 
 function Get-WebRTC {
@@ -931,9 +961,9 @@ function Build-Html {
     $showLeak = $Sections -contains 'Leak'
     $showNet = $Sections -contains 'NetQuality'
     $scopeLabel = ($allSections | Where-Object { $_ -in $Sections } | ForEach-Object { $sectionNames[$_] }) -join '、'
-    $ratingLabel = if ($showIP -and $showLeak -and $showNet) { '综合评级' } else { '部分检测 · 估分' }
+    $ratingLabel = $C.stats[0].k
     $id = $C.id; $shared = $C.shared; $risk = $C.risk; $svc = $C.svc; $postal = $C.postal
-    $leak = $C.leak; $ipv6 = $C.ipv6; $grid = $C.grid; $apb = $C.apb; $sp = $C.sp
+    $leak = $C.leak; $grid = $C.grid; $apb = $C.apb; $sp = $C.sp
     $sb = New-Object System.Text.StringBuilder
 
     # ---------- 摘要数值 ----------
@@ -972,10 +1002,10 @@ function Build-Html {
     $metaParts += $ipKind
     $meta = ($metaParts | ForEach-Object { Esc $_ }) -join ' · '
 
-    [void]$sb.Append("<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><title>节点体检 $(Esc $C.ip)</title>$CSS</head><body>")
+    [void]$sb.Append("<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><title>$($C.modeName) · $($C.family) · $(Esc $C.ip)</title>$CSS</head><body>")
 
     # ---------- 顶部 ----------
-    [void]$sb.Append("<div class='top'><div class='l'><div class='lbl'>Node inspection · 节点体检</div><div class='ip'>$(Esc $C.ip)</div><div class='meta'>$meta</div></div>")
+    [void]$sb.Append("<div class='top'><div class='l'><div class='lbl'>NodeCheck · $($C.modeName) · $($C.family)</div><div class='ip'>$(Esc $C.ip)</div><div class='meta'>$meta</div></div>")
     [void]$sb.Append("<div class='r'><div class='g'>$(Esc $C.grade)</div><div class='side'><div class='n'>$ratingLabel</div><div class='s'>$(Esc $C.score)</div><div class='m'>$scopeLabel</div></div></div></div>")
 
     # ---------- 摘要条 ----------
@@ -1002,6 +1032,9 @@ function Build-Html {
 
     # ---------- 核心区 ----------
     [void]$sb.Append("<div class='wrap'>")
+    foreach ($note in $C.notes) {
+        [void]$sb.Append("<div style='font-size:12px;color:var(--ink2);margin:4px 0 8px'>$(Esc $note)</div>")
+    }
     if ($showIP) {
         [void]$sb.Append("<div class='core'>")
 
@@ -1122,8 +1155,7 @@ function Build-Html {
             $wtag = if ($C.wr.verdict -eq 'No Leak') { "<span class='tag t-ok'>未泄露</span>" } else { "<span class='tag t-bad'>有泄露</span>" }
             [void]$sb.Append("<div class='lp'><span class='n'>WebRTC</span>$wtag</div>")
         } else { [void]$sb.Append("<div class='lp'><span class='n'>WebRTC</span><span class='tag t-warn'>未测</span></div>") }
-        $v6tag = if ($ipv6) { "<span class='tag t-ok'>$(Format-PrivateAddress $ipv6)</span>" } else { "<span class='tag t-bad'>无</span>" }
-        [void]$sb.Append("<div class='lp'><span class='n'>IPv6 出口</span>$v6tag</div>")
+        [void]$sb.Append("<div class='lp'><span class='n'>本次出口</span><span class='tag t-ok'>$($C.family)</span></div>")
         [void]$sb.Append("</div>")
 
         if ($leak -and @($leak.resolvers).Count -gt 0) {
@@ -1296,11 +1328,11 @@ function Save-Image {
 #  报告组装
 # =====================================================================
 function Measure-Throughput {
-    param($Proxy, [int]$Seconds = 15)
+    param($Proxy, [int]$Seconds = 15, [string]$Family)
     if (-not $CurlPath) { return $null }
     $base = @('-s', '-o', $NUL, '--max-time', "$Seconds")
     $a1 = $base + @('-w', '%{speed_download}', 'https://speed.cloudflare.com/__down?bytes=25000000')
-    $o1 = Invoke-NodeCurl -Arguments $a1 -Proxy $Proxy
+    $o1 = Invoke-NodeCurl -Arguments $a1 -Proxy $Proxy -Family $Family
     $dl = 0.0
     if ($o1) { [double]::TryParse(($o1 -join ''), [ref]$dl) | Out-Null }
     return [pscustomobject]@{ downMbps = [math]::Round($dl * 8 / 1e6, 2) }
@@ -1497,10 +1529,10 @@ function Write-NetReport {
 }
 
 function Write-LeakReport {
-    param($Leak, $Ipv6, $WebRTC, $IsLocal)
+    param($Leak, $Family, $WebRTC, $IsLocal)
     Write-Host ''
     Write-Host ('#' * 72) -ForegroundColor Cyan
-    Write-Host '                       泄露检测报告：DNS / WebRTC / IPv6' -ForegroundColor Cyan
+    Write-Host "                       泄露检测报告 · $Family" -ForegroundColor Cyan
     Write-Host ('#' * 72) -ForegroundColor Cyan
     if ($Leak) {
         $v = switch ($Leak.verdict) { 'safe' { '未泄露' } 'leak' { '疑似泄露' } 'public' { '公共 DNS' } default { '未测到' } }
@@ -1510,7 +1542,6 @@ function Write-LeakReport {
     if ($WebRTC) { Write-Host ('WebRTC ：{0}（Remote {1} / Local {2}）' -f $WebRTC.verdict, (Format-PrivateAddress $WebRTC.remote), (Format-PrivateAddress $WebRTC.local)) }
     elseif ($IsLocal) { Write-Host 'WebRTC ：未测到（无浏览器或页面失败）' }
     else { Write-Host 'WebRTC ：不适用（经代理走 UDP 会绕过代理，不测）' }
-    Write-Host ('IPv6   ：{0}' -f $(if ($Ipv6) { Format-PrivateAddress $Ipv6 } else { '无 IPv6 出口' }))
     Write-Host ('=' * 72)
     Write-Host ''
 }
@@ -1631,19 +1662,20 @@ function Test-Postal {
 }
 
 function Build-Context {
-    param($Proxy, [string]$kind)
+    param($Proxy, [string]$kind, [string]$Family, [string]$ExitIP)
+    $isV4 = $Family -eq 'IPv4'
     $wr = $null
     $script:PROG_DONE = 0
     $script:PROG_TOTAL = 1
     if ($Sections -contains 'IPQuality') { $script:PROG_TOTAL += 3 }
-    if ($Sections -contains 'Leak') { $script:PROG_TOTAL += 2; if (-not $Proxy) { $script:PROG_TOTAL += 1 } }
+    if ($Sections -contains 'Leak') { $script:PROG_TOTAL += 1; if (-not $Proxy) { $script:PROG_TOTAL += 1 } }
     if ($Sections -contains 'NetQuality') { $script:PROG_TOTAL += 3 }
     if ($Sections -contains 'BackrouteTrace') { $script:PROG_TOTAL += 1 }
-    $id = Get-Identity $Proxy
+    $id = Get-Identity -Proxy $Proxy -ip $ExitIP
     Step '基础信息'
     $ip = $id.ip
     $ctx = [ordered]@{
-        mode = $kind; ip = (Format-PrivateAddress $id.ip); asn = $id.asn; org = $id.org
+        mode = $kind; family = $Family; notes = @(); ip = (Format-PrivateAddress $id.ip); asn = $id.asn; org = $id.org
         city = "$(if ($id.city) { $id.city } else { '—' })$(if ($id.country) { ' · ' + $id.country } else { '' })"
         asnShort = $(if ($id.asnNum) { "AS$($id.asnNum)" } else { '—' })
         orgShort = $(if ($id.asnOrg) { $id.asnOrg } else { '—' })
@@ -1651,35 +1683,48 @@ function Build-Context {
         modeName = $(switch ($kind) { 'local' { '本机' } 'node' { '节点' } default { $kind } })
         proxyUsed = [bool]$Proxy
         id = $id; shared = $null; risk = $null; svc = $null; postal = $null
-        leak = $null; ipv6 = $null; wr = $null; grid = $null; apb = $null; sp = $null
+        leak = $null; wr = $null; grid = $null; apb = $null; sp = $null
         badges = @(); stats = @(); cards = @(); score = $null; grade = '—'; subs = $null
     }
 
-    $risk = $null; $svc = $null; $leak = $null; $ipv6 = $null; $shared = $null; $postal = $null
+    if (-not $isV4) {
+        if ($Sections -contains 'IPQuality') { $ctx.notes += '当前邮局与 DNS 黑名单检测仅支持 IPv4，已跳过。' }
+        if ($Sections -contains 'NetQuality') { $ctx.notes += '三网延迟目标仅支持 IPv4，已跳过。' }
+    }
+    if ($Proxy -or -not $CurlPath) {
+        $ctx.notes += '出口地址和归属按所选协议区分。流媒体、DNS 和测速的连接协议由代理或系统决定。'
+    } elseif ($Sections -contains 'Leak') {
+        $ctx.notes += 'WebRTC 反映本机浏览器环境，不区分出口协议。'
+    }
+    foreach ($note in $ctx.notes) { Write-Host "  $note" -ForegroundColor DarkGray }
+    $risk = $null; $svc = $null; $leak = $null; $shared = $null; $postal = $null
     $grid = $null; $apb = $null; $sp = $null
     if ($Sections -contains 'IPQuality') {
         $risk = Get-Risk -Proxy $Proxy -ip $id.ip -id $id
         Step '风险评分'
-        $postal = Test-Postal -ip $id.ip -Proxy $Proxy
-        Step '邮局检测'
-        $svc = Get-Streaming -Proxy $Proxy -useCC $(if ($id.useCC) { $id.useCC } else { $id.country })
+        if ($isV4) {
+            $postal = Test-Postal -ip $id.ip -Proxy $Proxy
+            Step '邮局检测'
+        } else { Step '跳过邮局检测' }
+        $svc = Get-Streaming -Proxy $Proxy -Family $Family -useCC $(if ($id.useCC) { $id.useCC } else { $id.country })
         $shared = Get-SharedUsers -Proxy $Proxy -ip $id.ip
         Step '流媒体解锁'
         Write-IPReport -Id $id -Risk $risk -Svc $svc -Postal $postal -Shared $shared
     }
     if ($Sections -contains 'Leak') {
-        $leak = Get-DnsLeak -Proxy $Proxy -exitAsnNum $id.asnNum
+        $leak = Get-DnsLeak -Proxy $Proxy -exitAsnNum $id.asnNum -Family $Family
         Step 'DNS 泄露'
-        $ipv6 = Get-Ipv6 -Proxy $Proxy
-        Step 'IPv6'
         if (-not $Proxy) {
             $wr = Get-WebRTC
             Step 'WebRTC'
         }
+        if ($NoImage) { Write-LeakReport -Leak $leak -Family $Family -WebRTC $wr -IsLocal (-not $Proxy) }
     }
     if ($Sections -contains 'NetQuality') {
-        $grid = Get-Grid -Proxy $Proxy
-        Step '三网延迟'
+        if ($isV4) {
+            $grid = Get-Grid -Proxy $Proxy
+            Step '三网延迟'
+        } else { Step '跳过三网延迟' }
         $apb = Get-JsonC "$API/${ip}?db=ipapi" -Proxy $Proxy -NoFollow
         if (-not $apb) {
             $rp = Get-JsonC "https://stat.ripe.net/data/prefix-overview/data.json?resource=$ip" -Proxy $Proxy -Timeout 15
@@ -1692,7 +1737,7 @@ function Build-Context {
             }
         }
         Step '网络归属'
-        $sp = Measure-Throughput -Proxy $Proxy -Seconds 15
+        $sp = Measure-Throughput -Proxy $Proxy -Seconds 15 -Family $Family
         Write-NetReport -Id $id -Grid $grid -Bgp $apb -Speed $sp
         if ($CurlPath) { Step '测速' } else { Step '跳过下载测速' }
     }
@@ -1700,7 +1745,7 @@ function Build-Context {
     Step-Newline
 
     $ctx.id = $id; $ctx.shared = $shared; $ctx.risk = $risk; $ctx.svc = $svc; $ctx.postal = $postal
-    $ctx.leak = $leak; $ctx.ipv6 = $ipv6; $ctx.wr = $wr; $ctx.grid = $grid; $ctx.apb = $apb; $ctx.sp = $sp
+    $ctx.leak = $leak; $ctx.wr = $wr; $ctx.grid = $grid; $ctx.apb = $apb; $ctx.sp = $sp
 
     # ---------- 综合评级：纯净 40 > 泄露 25 > 解锁 20 > 三网 10 > 邮局 5 ----------
     $unlockCnt = 0; $totalCnt = 0
@@ -1771,47 +1816,77 @@ function Build-Context {
     $ctx.subs = [ordered]@{ purity = [int]$purity; leak = [int]$leakScore; unlock = [int]$unlockScore; latency = [int]$latScore; mail = [int]$mailScore }
     $ctx.score = $total
     $ctx.grade = $grade
-    $ctx.stats = @(@{ k = '综合评级'; v = $grade; d = "$total/100" })
+    $rating = if ($isV4 -and $Sections -contains 'IPQuality' -and $Sections -contains 'NetQuality' -and $Sections -contains 'Leak') { '综合评级' } else { '部分检测 · 估分' }
+    $ctx.stats = @(@{ k = $rating; v = $grade; d = "$total/100" })
     return $ctx
 }
 
 # =====================================================================
 #  主流程
 # =====================================================================
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$results = @{}
-
-    if ($MODE -eq 'local' -or $MODE -eq 'compare') {
-        Write-Host '[*] 本机模式采集…' -ForegroundColor Cyan
-        $results.local = Build-Context -Proxy $null -kind 'local'
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+    $sources = @()
+    if ($MODE -ne 'node') { $sources += @{ Kind='local'; Label='本机'; Proxy=$null } }
+    if ($MODE -ne 'local') { $sources += @{ Kind='node'; Label='节点'; Proxy=$PX } }
+    $targets = @()
+    $families = @('IPv4','IPv6')
+    if ($AddressFamily -and $AddressFamily -ne 'Both') {
+        $families = @($families | Where-Object { $_ -eq $AddressFamily })
     }
-    if ($MODE -eq 'node' -or $MODE -eq 'compare') {
-        Write-Host '[*] 节点模式采集…' -ForegroundColor Cyan
-        $results.node = Build-Context -Proxy $PX -kind 'node'
-    }
-
-    foreach ($k in $results.Keys) {
-        if ($Wizard) { Write-Host "  正在生成$($results[$k].modeName)报告…" -ForegroundColor Cyan }
-        $C = $results[$k]
-        $html = Build-Html -C $C
-        if ($Json) {
-            $jp = Join-Path $OutDir ("nodeck-{0}-{1}.json" -f $k, $stamp)
-            [pscustomobject]@{ ip = $C.ip; asn = $C.asn; city = $C.city; stats = $C.stats; score = $C.score } |
-                ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $jp -Encoding UTF8
-            Write-Host (" JSON: $jp")
-        }
-        if (-not $NoImage) {
-            $png = Join-Path $OutDir ("nodeck-{0}-{1}.png" -f $k, $stamp)
-            try {
-                Save-Image -Html $html -OutPng $png
-                Write-Host ""; Write-Host (" 长图: $png") -ForegroundColor Green
-            } catch {
-                $hp = Join-Path $OutDir ("nodeck-{0}-{1}.html" -f $k, $stamp)
-                [IO.File]::WriteAllText($hp, $html, (New-Object Text.UTF8Encoding $false))
-                Write-Host (" 渲染失败（{0}），已输出 HTML: {1}" -f $_.Exception.Message, $hp) -ForegroundColor Yellow
+    Write-Host '  正在确认可用的公网出口…' -ForegroundColor Cyan
+    foreach ($source in $sources) {
+        foreach ($family in $families) {
+            $address = Get-ExitAddress -Proxy $source.Proxy -Family $family
+            if (-not $address) {
+                Write-Host "  $($source.Label) · $family    未检测到可用出口" -ForegroundColor DarkGray
+                continue
             }
+            Write-Host "  $($source.Label) · $family    $(Format-PrivateAddress $address)" -ForegroundColor Green
+            $targets += @{ Source=$source; Family=$family; Address=$address }
         }
     }
+    if (-not $targets.Count) { throw '未能确认可用出口，请检查网络、所选协议或节点凭据。' }
+    $detectedFamilies = @($targets | ForEach-Object { $_.Family } | Sort-Object -Unique)
+    if ($detectedFamilies.Count -gt 1 -and -not $AddressFamily -and ($Wizard -or -not $PSBoundParameters.ContainsKey('Sections'))) {
+        $selected = @(Read-AddressFamilies)
+        if (-not $selected.Count) { return }
+        $targets = @($targets | Where-Object { $_.Family -in $selected })
+    }
+    Write-Host "  将分别检测 $($targets.Count) 个出口。" -ForegroundColor Cyan
+    $completed = 0
+    foreach ($target in $targets) {
+        $source = $target.Source
+        $family = $target.Family
+        $k = $source.Kind + '-' + $family.ToLowerInvariant()
+        Write-Host "[*] $($source.Label) · $family  $(Format-PrivateAddress $target.Address)" -ForegroundColor Cyan
+        try {
+            $C = Build-Context -Proxy $source.Proxy -kind $source.Kind -Family $family -ExitIP $target.Address
+            if ($Wizard) { Write-Host "  正在生成$($C.modeName) $family 报告…" -ForegroundColor Cyan }
+            if ($Json) {
+                $jp = Join-Path $OutDir ("nodeck-{0}-{1}.json" -f $k, $stamp)
+                [pscustomobject]@{ family = $family; ip = $C.ip; asn = $C.asn; city = $C.city; stats = $C.stats; score = $C.score; notes = $C.notes } |
+                    ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $jp -Encoding UTF8
+                Write-Host (" JSON: $jp")
+            }
+            if (-not $NoImage) {
+                $html = Build-Html -C $C
+                $png = Join-Path $OutDir ("nodeck-{0}-{1}.png" -f $k, $stamp)
+                try {
+                    Save-Image -Html $html -OutPng $png
+                    Write-Host ""; Write-Host (" 长图: $png") -ForegroundColor Green
+                } catch {
+                    $hp = Join-Path $OutDir ("nodeck-{0}-{1}.html" -f $k, $stamp)
+                    [IO.File]::WriteAllText($hp, $html, (New-Object Text.UTF8Encoding $false))
+                    Write-Host (" 渲染失败（{0}），已输出 HTML: {1}" -f $_.Exception.Message, $hp) -ForegroundColor Yellow
+                }
+            }
+            $completed++
+        } catch {
+            if ($targets.Count -eq 1) { throw }
+            Write-Host ("  {0} {1} 检测失败。{2}" -f $source.Label, $family, $_.Exception.Message) -ForegroundColor Yellow
+        }
+    }
+    if (-not $completed) { throw '所有所选出口均检测失败。' }
 } catch {
     if (-not $Wizard) { throw }
     Write-Host ("  检测中断。{0}" -f $_.Exception.Message) -ForegroundColor Yellow
@@ -1829,7 +1904,7 @@ $results = @{}
 
 if ($Wizard -and -not $NoImage) {
     Write-Host ''
-    Write-Host "  已生成 $($results.Count) 份报告，保存在 $OutDir" -ForegroundColor Green
+    Write-Host "  已生成 $completed 份报告，保存在 $OutDir" -ForegroundColor Green
     if ((Read-MenuChoice '  回车打开报告文件夹，输入 0 退出' @('1','0') '1') -eq '1') {
         try { Invoke-Item -LiteralPath $OutDir }
         catch { Write-Host "  无法自动打开，请手动打开 $OutDir" -ForegroundColor Yellow }
