@@ -1976,12 +1976,19 @@ function Build-Context {
     $okMail = 0; $totMail = 0
     if ($postal -and $postal.services) { $totMail = @($postal.services).Count; $okMail = @($postal.services | Where-Object { $_.ok }).Count }
 
-    # 1) IP 纯净度 40
+    # 1) IP 纯净度 40：同一因子只看是否命中，多个源同时命中不重复扣分
     $purity = 40
     if ($risk -and $risk.rows) {
-        $hits = 0
-        foreach ($row in $risk.rows) { foreach ($f in @('proxy', 'vpn', 'dc', 'abuse')) { if ($row[$f] -eq $true) { $hits++ } } }
-        $purity -= [Math]::Min(12, $hits * 2)
+        $flagHit = @{ proxy = $false; vpn = $false; dc = $false; abuse = $false }
+        foreach ($row in $risk.rows) {
+            foreach ($f in @('proxy', 'vpn', 'dc', 'abuse')) { if ($row[$f] -eq $true) { $flagHit[$f] = $true } }
+        }
+        $penalty = 0
+        if ($flagHit['proxy']) { $penalty += 3 }
+        if ($flagHit['vpn']) { $penalty += 3 }
+        if ($flagHit['dc']) { $penalty += 2 }
+        if ($flagHit['abuse']) { $penalty += 4 }
+        $purity -= [Math]::Min(12, $penalty)
         $maxScore = -1
         foreach ($row in $risk.rows) {
             $sc = [string]$row.score
