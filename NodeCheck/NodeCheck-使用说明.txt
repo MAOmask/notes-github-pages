@@ -52,6 +52,21 @@ IPv6 只保留前两组。旧报告不会自动修改。分享前请检查位置
   退出时会清理本次临时目录。异常中断后，下次启动会尝试清理超过 24 小时的残留目录。
   报告、你下载的 ZIP 和手动解压的文件都会保留。
 
+可选：API Key（让风险评分更完整）
+  不填 Key 也能跑：ipwho.is、ip-api.com、ipapi.is 匿名额度、RIPE Stat 都免 Key。
+  想减少「风险源未返回」，把免费 Key 放进同目录的 keys.json，再用 -KeyFile 加载：
+    {
+      "ipinfo":     ["ipinfo token"],
+      "ipapi_is":   ["ipapi.is key"],
+      "ipdata":     ["ipdata key"],
+      "abuseipdb":  ["AbuseIPDB key"],
+      "ipregistry": ["ipregistry key"],
+      "vpnapi":     ["vpnapi key"]
+    }
+    .\Invoke-NodeReport.ps1 -KeyFile .\keys.json
+  同一服务可填多个 Key，脚本自动轮询；失败的 Key 冷却 15 分钟再试。
+  Key 只从本地文件读取，不会写入脚本，也不会随报告上传。注册地优先取 RIPE Stat。
+
 常见问题
   只有本机选项？便携版 curl 准备失败。仍可检测本机，但会跳过下载测速和
   DNS 黑名单查询。节点和对比功能需要 Windows 版 curl，安装后重新打开向导。

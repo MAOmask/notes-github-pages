@@ -378,6 +378,7 @@ $KEY_POOL = @{
     ipapi_is    = @('')
     ipregistry  = @('')
     ipdata      = @('')
+    vpnapi      = @('')
 }
 $KEYS = @{}
 $KEYSTATE = @{}
@@ -422,16 +423,26 @@ function Invoke-NodeCurl {
         if ($Family -eq 'IPv4') { $Arguments += '--ipv4' }
         elseif ($Family -eq 'IPv6') { $Arguments += '--ipv6' }
     }
-    if (-not $Proxy) { return & $CurlPath -q @Arguments 2>$null }
-    if ($Proxy.Scheme -eq 'socks5h') { $Arguments += @('--socks5-hostname', $Proxy.Label) }
-    elseif ($Proxy.Scheme -eq 'socks5') { $Arguments += @('--socks5', $Proxy.Label) }
-    else { $Arguments += @('--proxy', "$($Proxy.Scheme)://$($Proxy.Label)") }
-    if ($Proxy.User) {
-        # 只通过标准输入传递认证信息，避免密码出现在 curl 的进程参数中。
-        $OutputEncoding = New-Object Text.UTF8Encoding $false
-        $auth = "$($Proxy.User):$($Proxy.Pass)".Replace('\','\\').Replace('"','\"')
-        ('proxy-user = "' + $auth + '"') | & $CurlPath -q --config - @Arguments 2>$null
-    } else { & $CurlPath -q @Arguments 2>$null }
+    if ($Proxy) {
+        if ($Proxy.Scheme -eq 'socks5h') { $Arguments += @('--socks5-hostname', $Proxy.Label) }
+        elseif ($Proxy.Scheme -eq 'socks5') { $Arguments += @('--socks5', $Proxy.Label) }
+        else { $Arguments += @('--proxy', "$($Proxy.Scheme)://$($Proxy.Label)") }
+    }
+    # 原生程序输出按控制台编码解码；不切到 UTF-8 时含中文的 JSON 会被截坏，导致解析失败。
+    $prevEnc = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
+        if (-not $Proxy) { return & $CurlPath -q @Arguments 2>$null }
+        if ($Proxy.User) {
+            # 只通过标准输入传递认证信息，避免密码出现在 curl 的进程参数中。
+            $OutputEncoding = New-Object Text.UTF8Encoding $false
+            $auth = "$($Proxy.User):$($Proxy.Pass)".Replace('\','\\').Replace('"','\"')
+            return ('proxy-user = "' + $auth + '"' | & $CurlPath -q --config - @Arguments 2>$null)
+        }
+        return (& $CurlPath -q @Arguments 2>$null)
+    } finally {
+        [Console]::OutputEncoding = $prevEnc
+    }
 }
 
 function Invoke-Curl {
@@ -464,6 +475,17 @@ function Get-JsonC {
     $t = Invoke-Curl -Url $Url -Proxy $Proxy -NoFollow:$NoFollow -Timeout $Timeout -Headers $Headers
     if (-not $t) { return $null }
     try { return ($t | ConvertFrom-Json) } catch { return $null }
+}
+
+function Get-JsonRetry {
+    # 带 Key 的源偶发 429/瞬断时补一次，避免整行缺失。
+    param([string]$Url, $Proxy, [int]$Timeout = 15, [hashtable]$Headers, [int]$Tries = 2, [int]$GapMs = 500)
+    for ($i = 0; $i -lt $Tries; $i++) {
+        $j = Get-JsonC -Url $Url -Proxy $Proxy -Timeout $Timeout -Headers $Headers
+        if ($j) { return $j }
+        if ($i -lt $Tries - 1) { Start-Sleep -Milliseconds $GapMs }
+    }
+    return $null
 }
 
 # ---------------- SOCKS5 建连计时 ----------------
@@ -608,6 +630,33 @@ function Get-Identity {
         if ($mm.Country.RegisteredCountry.IsoCode) { $o.reg = [string]$mm.Country.RegisteredCountry.IsoCode; $o.regCN = [string]$mm.Country.RegisteredCountry.Name }
         if ($mm.City.Location.TimeZone) { $o.tz = [string]$mm.City.Location.TimeZone }
     }
+    # 聚合站不可用时用 ipinfo Lite 补身份；带 Token 才有稳定额度。
+    $infoKey = Next-Key 'ipinfo'
+    if ($infoKey) {
+        $li = Get-JsonRetry -Url "https://api.ipinfo.io/lite/$ip" -Proxy $Proxy -Timeout 15 -Headers @{ Authorization = "Bearer $infoKey" }
+        if ($li -and ($li.country_code -or $li.asn)) {
+            if (-not $o.useCC -and $li.country_code) { $o.useCC = [string]$li.country_code }
+            if (-not $o.useCN -and $li.country) { $o.useCN = [string]$li.country }
+            if (-not $o.asnNum -and $li.asn) { $o.asnNum = ([string]$li.asn -replace '^AS', '') }
+            if ($li.as_name) {
+                if (-not $o.asnOrg) { $o.asnOrg = [string]$li.as_name }
+                if (-not $o.asn -and $o.asnNum) { $o.asn = ('AS{0} {1}' -f $o.asnNum, $li.as_name) }
+            }
+        } else { Set-KeyBad 'ipinfo' $infoKey }
+    }
+    # 注册地兜底：RIPE Stat 的 whois 聚合覆盖五大 RIR，免 Key，比 RDAP 字段稳定。
+    if (-not $o.reg) {
+        $ws = Get-JsonRetry -Url "https://stat.ripe.net/data/whois/data.json?resource=$ip" -Proxy $Proxy -Timeout 15
+        if ($ws -and $ws.data -and $ws.data.records) {
+            foreach ($rec in @($ws.data.records)) {
+                foreach ($a in @($rec)) {
+                    if ($a -and ([string]$a.key -match '^country$') -and $a.value) { $o.reg = ([string]$a.value).ToUpperInvariant(); break }
+                }
+                if ($o.reg) { break }
+            }
+            if ($o.reg) { $o.regCN = $o.reg }
+        }
+    }
     if (-not $o.useCC) { $o.useCC = $o.countryCode }
     if (-not $o.useCN) { $o.useCN = $o.country }
     if ($o.asn -match 'AS(\d+)') { $o.asnNum = $Matches[1] }
@@ -616,41 +665,88 @@ function Get-Identity {
 }
 function Get-Risk {
     param($Proxy, [string]$ip, $id)
-    $r = [ordered]@{ rows = @(); factors = @{} }
+    $r = [ordered]@{ rows = @(); factors = @{}; sources = @() }
+    $srcState = New-Object 'System.Collections.Generic.List[object]'
+
+    # ---- 免 Key / 聚合源：能拿到就用，拿不到不阻塞后面的直连源 ----
     $i2 = Get-JsonC "$API/$ip`?db=ip2location" -Proxy $Proxy -NoFollow
     $sc = Get-JsonC "$API/$ip`?db=scamalytics" -Proxy $Proxy -NoFollow
     $ap = Get-JsonC "$API/$ip`?db=ipapi" -Proxy $Proxy -NoFollow
     $ab = Get-JsonC "$API/$ip`?db=abuseipdb" -Proxy $Proxy -NoFollow
+    $ir = Get-JsonC "$API/$ip`?db=ipregistry" -Proxy $Proxy -NoFollow
     $wid = Get-JsonC "https://ipinfo.io/widget/demo/$ip" -Proxy $Proxy
-    # ---- 带 Key 的直连源（轮询；失败冷却 15 分钟）----
+    $srcState.Add(@{ name = '聚合站'; ok = [bool]($i2 -or $sc -or $ap -or $ab -or $ir) })
+
+    # ---- 直连源（带 Key 轮询；失败冷却 15 分钟）----
     if (-not $i2) {
         $k = Next-Key 'ip2location'
         if ($k) {
-            $r2 = Get-JsonC "https://api.ip2location.io/?key=$k&ip=$ip" -Proxy $Proxy -Timeout 20
-            if ($r2 -and $r2.ip) { $i2 = [pscustomobject]@{ fraud_score = $r2.fraud_score; usage_type = $r2.usage_type; as_info = [pscustomobject]@{ as_usage_type = $r2.usage_type }; is_proxy = $r2.is_proxy; is_vpn = $null; is_datacenter = $null; is_abuser = $null } }
+            $r2 = Get-JsonRetry -Url "https://api.ip2location.io/?key=$k&ip=$ip" -Proxy $Proxy -Timeout 20
+            if ($r2 -and $r2.ip) { $i2 = [pscustomobject]@{ fraud_score = $r2.fraud_score; usage_type = $r2.usage_type; as_info = [pscustomobject]@{ as_usage_type = $r2.usage_type }; is_proxy = $r2.is_proxy; is_vpn = $null; is_datacenter = $null; is_abuser = $null; is_tor = $null; is_crawler = $null; country_code = $r2.country_code } }
             else { Set-KeyBad 'ip2location' $k }
         }
     }
-    if (-not $ap) {
-        $k = Next-Key 'ipapi_is'
-        if ($k) {
-            $r2 = Get-JsonC "https://api.ipapi.is/?q=$ip&key=$k" -Proxy $Proxy -Timeout 20
-            if ($r2 -and $r2.ip) { $ap = $r2 } else { Set-KeyBad 'ipapi_is' $k }
-        }
+    # ipapi.is：聚合站缺失时直连；无 Key 也能拿精简结果。
+    $apKey = Next-Key 'ipapi_is'
+    if (-not $ap -or -not $ap.ip) {
+        $hd = @{}
+        if ($apKey) { $hd['Authorization'] = "Bearer $apKey" }
+        $d = Get-JsonRetry -Url "https://api.ipapi.is/?q=$ip" -Proxy $Proxy -Timeout 20 -Headers $hd
+        if ($d -and $d.ip) { $ap = $d } elseif ($apKey) { Set-KeyBad 'ipapi_is' $apKey }
     }
+    $srcState.Add(@{ name = 'ipapi.is'; ok = [bool]($ap -and $ap.ip) })
+
     if (-not $ab) {
         $k = Next-Key 'abuseipdb'
         if ($k) {
-            $r2 = Get-JsonC "https://api.abuseipdb.com/api/v2/check?ipAddress=$ip&maxAgeInDays=90" -Proxy $Proxy -Timeout 20 -Headers @{ Key = $k; Accept = 'application/json' }
+            $r2 = Get-JsonRetry -Url "https://api.abuseipdb.com/api/v2/check?ipAddress=$ip&maxAgeInDays=90" -Proxy $Proxy -Timeout 20 -Headers @{ Key = $k; Accept = 'application/json' }
             if ($r2 -and $r2.data) { $ab = [pscustomobject]@{ data = [pscustomobject]@{ abuseConfidenceScore = $r2.data.abuseConfidenceScore; usageType = $r2.data.usageType } } }
             else { Set-KeyBad 'abuseipdb' $k }
         }
     }
+    $srcState.Add(@{ name = 'AbuseIPDB'; ok = [bool]($ab -and $null -ne $ab.data.abuseConfidenceScore) })
+
+    # ipdata：威胁标记较全，免费档禁止商用。
+    $ipd = $null
+    $k = Next-Key 'ipdata'
+    if ($k) {
+        $ipd = Get-JsonRetry -Url "https://api.ipdata.co/$ip`?api-key=$k" -Proxy $Proxy -Timeout 20
+        if ($ipd -and -not $ipd.ip) { $ipd = $null; Set-KeyBad 'ipdata' $k }
+    }
+    $srcState.Add(@{ name = 'ipdata'; ok = [bool]$ipd })
+
+    if (-not $ir) {
+        $key = Next-Key 'ipregistry'
+        if ($key) {
+            $ir = Get-JsonRetry -Url "https://api.ipregistry.co/${ip}?hostname=true&key=$key" -Proxy $Proxy -Timeout 15
+            if (-not $ir) { Set-KeyBad 'ipregistry' $key }
+        }
+    }
+    $srcState.Add(@{ name = 'ipregistry'; ok = [bool]$ir })
+
+    # vpnapi.io：只判 VPN/代理/Tor，响应小、速度快。
+    $vp = $null
+    $k = Next-Key 'vpnapi'
+    if ($k) {
+        $vp = Get-JsonRetry -Url "https://vpnapi.io/api/$ip`?key=$k" -Proxy $Proxy -Timeout 15
+        if ($vp -and -not $vp.ip) { $vp = $null; Set-KeyBad 'vpnapi' $k }
+    }
+    $srcState.Add(@{ name = 'vpnapi.io'; ok = [bool]$vp })
+
+    # ---- 风险评分行：每个源独立判断，缺谁都不影响其他行 ----
     $rows = @()
-    if ($i2) { $rows += @{ n = 'IP2Location'; score = "$([int]$i2.fraud_score)"; lvl = 'low'; proxy = $i2.is_proxy; vpn = $i2.is_vpn; dc = $i2.is_datacenter; abuse = $i2.is_abuser } }
-    if ($sc.scamalytics.scamalytics_score -ne $null) { $rows += @{ n = 'Scamalytics'; score = "$([int]$sc.scamalytics.scamalytics_score)"; lvl = 'low'; proxy = $sc.external_datasources.firehol.is_proxy; vpn = $sc.scamalytics.scamalytics_proxy.is_vpn; dc = $sc.scamalytics.scamalytics_proxy.is_datacenter; abuse = $sc.scamalytics.is_blacklisted_external } }
-    if ($ap.company.abuser_score -ne $null) { $rows += @{ n = 'ipapi.is'; score = ('{0:N2}%' -f [double]([string]$ap.company.abuser_score -replace '[^0-9.]', '')); lvl = 'low'; proxy = $ap.is_proxy; vpn = $ap.is_vpn; dc = $ap.is_datacenter; abuse = $ap.is_abuser } }
-    if ($ab.data.abuseConfidenceScore -ne $null) { $rows += @{ n = 'AbuseIPDB'; score = "$([int]$ab.data.abuseConfidenceScore)"; lvl = 'low'; proxy = $wid.data.privacy.proxy; vpn = $wid.data.privacy.vpn; dc = $wid.data.privacy.hosting; abuse = $null } }
+    if ($i2 -and $null -ne $i2.fraud_score) { $rows += @{ n = 'IP2Location'; score = "$([int]$i2.fraud_score)"; lvl = 'low'; proxy = $i2.is_proxy; vpn = $i2.is_vpn; dc = $i2.is_datacenter; abuse = $i2.is_abuser } }
+    if ($sc -and $null -ne $sc.scamalytics.scamalytics_score) { $rows += @{ n = 'Scamalytics'; score = "$([int]$sc.scamalytics.scamalytics_score)"; lvl = 'low'; proxy = $sc.external_datasources.firehol.is_proxy; vpn = $sc.scamalytics.scamalytics_proxy.is_vpn; dc = $sc.scamalytics.scamalytics_proxy.is_datacenter; abuse = $sc.scamalytics.is_blacklisted_external } }
+    if ($ap -and $ap.company -and $null -ne $ap.company.abuser_score) {
+        $scoreTxt = ('{0:N2}%' -f [double]([string]$ap.company.abuser_score -replace '[^0-9.]', ''))
+        $rows += @{ n = 'ipapi.is'; score = $scoreTxt; lvl = 'low'; proxy = $ap.is_proxy; vpn = $ap.is_vpn; dc = $ap.is_datacenter; abuse = $ap.is_abuser }
+    } elseif ($ap -and $null -ne $ap.is_proxy) {
+        $rows += @{ n = 'ipapi.is'; score = '—'; lvl = 'na'; proxy = $ap.is_proxy; vpn = $ap.is_vpn; dc = $ap.is_datacenter; abuse = $ap.is_abuser }
+    }
+    if ($ab -and $null -ne $ab.data.abuseConfidenceScore) { $rows += @{ n = 'AbuseIPDB'; score = "$([int]$ab.data.abuseConfidenceScore)"; lvl = 'low'; proxy = $wid.data.privacy.proxy; vpn = $wid.data.privacy.vpn; dc = $wid.data.privacy.hosting; abuse = $null } }
+    if ($ipd -and $ipd.threat) { $rows += @{ n = 'ipdata'; score = '—'; lvl = 'na'; proxy = $ipd.threat.is_proxy; vpn = $ipd.threat.is_vpn; dc = $ipd.threat.is_datacenter; abuse = $ipd.threat.is_known_abuser } }
+    if ($vp -and $vp.security) { $rows += @{ n = 'VPNAPI'; score = '—'; lvl = 'na'; proxy = $vp.security.proxy; vpn = $vp.security.vpn; dc = $null; abuse = $null } }
+    if ($ir -and $ir.security) { $rows += @{ n = 'ipregistry'; score = '—'; lvl = 'na'; proxy = $ir.security.is_proxy; vpn = $ir.security.is_vpn; dc = $ir.security.is_cloud_provider; abuse = $ir.security.is_abuser } }
     if (@($rows).Count -eq 0) {
         $fx = Get-JsonC "http://ip-api.com/json/$ip`?fields=status,proxy,hosting,mobile" -Proxy $Proxy -Timeout 12
         if ($fx -and $fx.status -eq 'success') {
@@ -663,25 +759,18 @@ function Get-Risk {
         }
     }
     $r.rows = $rows
-    $ir = Get-JsonC "$API/$ip`?db=ipregistry" -Proxy $Proxy -NoFollow
-    if (-not $ir) {
-        $key = Next-Key 'ipregistry'
-        if ($key) {
-            $ir = Get-JsonC "https://api.ipregistry.co/${ip}?hostname=true&key=$key" -Proxy $Proxy -Timeout 15
-            if (-not $ir) { Set-KeyBad 'ipregistry' $key }
-        }
-    }
     # 风险因子矩阵（8 库，字段缺失填 $null）
     $mx = [ordered]@{}
     $mx['IP2Location'] = @{ cc = $i2.country_code; proxy = $i2.is_proxy; tor = $i2.is_tor; vpn = $i2.is_vpn; dc = $i2.is_datacenter; abuse = $i2.is_abuser; bot = $i2.is_crawler }
-    $mx['ipapi'] = @{ cc = $ap.location.country_code; proxy = $ap.is_proxy; tor = $ap.is_tor; vpn = $ap.is_vpn; dc = $ap.is_datacenter; abuse = $ap.is_abuser; bot = $null }
+    $mx['ipapi'] = @{ cc = $ap.location.country_code; proxy = $ap.is_proxy; tor = $ap.is_tor; vpn = $ap.is_vpn; dc = $ap.is_datacenter; abuse = $ap.is_abuser; bot = $ap.is_crawler }
     $mx['ipregistry'] = @{ cc = $ir.location.country.code; proxy = $ir.security.is_proxy; tor = $ir.security.is_tor; vpn = $ir.security.is_vpn; dc = $ir.security.is_cloud_provider; abuse = $ir.security.is_abuser; bot = $ir.security.is_crawler }
-    $mx['DBIP'] = @{ cc = $null; proxy = $null; tor = $null; vpn = $null; dc = $null; abuse = $null; bot = $null }
+    $mx['VPNAPI'] = @{ cc = $vp.location.country_code; proxy = $vp.security.proxy; tor = $vp.security.tor; vpn = $vp.security.vpn; dc = $null; abuse = $null; bot = $null }
     $mx['Scamalytics'] = @{ cc = $sc.external_datasources.maxmind_geolite2.ip_country_code; proxy = $sc.external_datasources.firehol.is_proxy; tor = $sc.external_datasources.x4bnet.is_tor; vpn = $sc.scamalytics.scamalytics_proxy.is_vpn; dc = $sc.scamalytics.scamalytics_proxy.is_datacenter; abuse = $sc.scamalytics.is_blacklisted_external; bot = $sc.external_datasources.x4bnet.is_blacklisted_spambot }
-    $mx['ipdata'] = @{ cc = $id.country_code; proxy = $id.threat.is_proxy; tor = $id.threat.is_tor; vpn = $null; dc = $id.threat.is_datacenter; abuse = $id.threat.is_known_abuser; bot = $null }
+    $mx['ipdata'] = @{ cc = $ipd.country_code; proxy = $ipd.threat.is_proxy; tor = $ipd.threat.is_tor; vpn = $ipd.threat.is_vpn; dc = $ipd.threat.is_datacenter; abuse = $ipd.threat.is_known_abuser; bot = $null }
     $mx['IPinfo'] = @{ cc = $id.useCC; proxy = $wid.data.privacy.proxy; tor = $wid.data.privacy.tor; vpn = $wid.data.privacy.vpn; dc = $wid.data.privacy.hosting; abuse = $null; bot = $null }
     $mx['IPWHOIS'] = @{ cc = $id.useCC; proxy = $null; tor = $null; vpn = $null; dc = $null; abuse = $null; bot = $null }
     $r.matrix = $mx
+    $r.sources = @($srcState | ForEach-Object { [pscustomobject]@{ name = $_.name; ok = [bool]$_.ok } })
     $r.usage = @(
         $(if ($wid.data.asn.type) { Map-Type $wid.data.asn.type } else { '—' }),
         $(if ($ir.connection.type) { Map-Type $ir.connection.type } else { '—' }),
@@ -1823,6 +1912,12 @@ function Build-Context {
     if ($Sections -contains 'IPQuality') {
         $risk = Get-Risk -Proxy $Proxy -ip $id.ip -id $id
         Step '风险评分'
+        $failedSrc = @($risk.sources | Where-Object { -not $_.ok } | ForEach-Object { $_.name })
+        if ($failedSrc.Count -gt 0) {
+            $srcNote = '风险源未返回：' + ($failedSrc -join '、') + '。'
+            $ctx.notes += $srcNote
+            Write-Host "  $srcNote" -ForegroundColor DarkGray
+        }
         $postal = Test-Postal -ip $id.ip -Proxy $Proxy -Family $Family
         Step '邮局检测'
         if (-not $postal.mxTested) {
