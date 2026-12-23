@@ -372,13 +372,13 @@ if (-not $Sections -or $Sections.Count -eq 0) {
 # 服务名：ipinfo / abuseipdb / ip2location / ipapi_is / ipregistry / ipdata
 # 每个服务可填多个 Key，脚本自动轮询；失败的 Key 冷却 15 分钟后重试；留空则走免 Key 源
 $KEY_POOL = @{
-    ipinfo      = @('')
-    abuseipdb   = @('')
+    ipinfo      = @('61ff729b829617')
+    abuseipdb   = @('f0739372fa1a3f551666943989df6605eb96398596849133f7bdbc45f73dac43ae5a1e8dca48646e')
     ip2location = @('')
-    ipapi_is    = @('')
-    ipregistry  = @('')
-    ipdata      = @('')
-    vpnapi      = @('')
+    ipapi_is    = @('1cfa7f6c7ca9a532205a')
+    ipregistry  = @('ira_mH8FrPHLGuiUSUmW1e9PfBqrEqbWX53PUlIR')
+    ipdata      = @('f812e3af78ef942c67868a11ba3dc8d5d40011c8b5f17c71bcffec6c')
+    vpnapi      = @('e12289ed242341d9af96cea21c2f8b31')
 }
 $KEYS = @{}
 $KEYSTATE = @{}
