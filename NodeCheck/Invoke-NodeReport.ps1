@@ -469,6 +469,8 @@ function Get-JsonC {
 # ---------------- SOCKS5 建连计时 ----------------
 function Measure-Socks5Tcp {
     param($Sock, [string]$Target, [int]$Port, [int]$TimeoutMs = 3000)
+    # 去掉 IPv6 字面量的 %scope 后缀，SOCKS5 请求里不能带。
+    $Target = ($Target -split '%')[0]
     $c = New-Object Net.Sockets.TcpClient; $c.NoDelay = $true
     try { $c.Connect($Sock.Host, $Sock.Port) } catch { return $null }
     try {
@@ -488,7 +490,15 @@ function Measure-Socks5Tcp {
             if ($s.Read($b, 0, 2) -lt 2 -or $b[1] -ne 0) { return $null }
         }
         $ipo = $null
-        if ([Net.IPAddress]::TryParse($Target, [ref]$ipo)) {
+        $parsed = [Net.IPAddress]::TryParse($Target, [ref]$ipo)
+        if ($parsed -and $ipo.IsIPv4MappedToIPv6) { $ipo = $ipo.MapToIPv4() }
+        if ($parsed -and $ipo.AddressFamily -eq 'InterNetworkV6') {
+            # IPv6 字面量用 ATYP=4，后接 16 字节地址。
+            $ib = $ipo.GetAddressBytes(); $req = New-Object byte[] 22
+            $req[0] = 5; $req[1] = 1; $req[2] = 0; $req[3] = 4
+            [Array]::Copy($ib, 0, $req, 4, 16)
+            $req[20] = [byte][math]::Floor($Port / 256); $req[21] = [byte]($Port -band 255)
+        } elseif ($parsed) {
             $ib = $ipo.GetAddressBytes(); $req = New-Object byte[] 10
             $req[0] = 5; $req[1] = 1; $req[2] = 0; $req[3] = 1
             $req[4] = $ib[0]; $req[5] = $ib[1]; $req[6] = $ib[2]; $req[7] = $ib[3]
@@ -772,6 +782,8 @@ function Get-DnsLeak {
 }
 
 function Get-WebRTC {
+    # 有节点且无需认证时让浏览器直接走 SOCKS5，结果才对应节点出口而不是本机。
+    param($Proxy)
     $browser = @(
         "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
         "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
@@ -779,25 +791,51 @@ function Get-WebRTC {
         "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $browser) { return $null }
+    # 浏览器命令行不支持 SOCKS5 用户名密码，带认证的节点只能跳过。
+    if ($Proxy -and $Proxy.User) { return $null }
+    $mode = 'local'
+    $opts = @('--headless=new', '--disable-gpu', '--no-first-run', '--disable-extensions')
+    if ($Proxy) {
+        $mode = 'proxy'
+        $opts += ('--proxy-server=socks5://{0}:{1}' -f $Proxy.Host, $Proxy.Port)
+    }
     $work = Join-Path $RunDir ('webrtc-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $work -Force | Out-Null
     try {
-        $dom = & $browser --headless=new --disable-gpu --no-first-run --disable-extensions "--user-data-dir=$(Join-Path $work 'p')" --virtual-time-budget=20000 --dump-dom 'https://browserleaks.com/webrtc' 2>$null | Out-String
+        $opts += "--user-data-dir=$(Join-Path $work 'p')"
+        $opts += @('--virtual-time-budget=20000', '--dump-dom', 'https://browserleaks.com/webrtc')
+        $dom = & $browser @opts 2>$null | Out-String
         if (-not $dom) { return $null }
         $txt = ($dom -replace '<script[\s\S]*?</script>', ' ' -replace '<[^>]+>', ' ' -replace '\s+', ' ')
-        $remote = ([regex]::Match($txt, 'Your Remote IP[\s\S]{0,80}?IPv4 Address\s+(\S+)')).Groups[1].Value
+        $remote = ([regex]::Match($txt, 'Your Remote IP[\s\S]{0,80}?IPv[46] Address\s+(\S+)')).Groups[1].Value
         $k = $txt.IndexOf('Your WebRTC IP')
         $seg = if ($k -ge 0) { $txt.Substring($k, [Math]::Min(140, $txt.Length - $k)) } else { '' }
         $verdict = if ($seg -match 'No Leak') { 'No Leak' } elseif ($seg -match 'Leak') { 'Leak' } else { 'unknown' }
         $local = ([regex]::Match($txt, 'Local IP Address\s+(\S+)')).Groups[1].Value
         $pub = ([regex]::Match($txt, 'Public IP Address\s+(\S+)')).Groups[1].Value
-        return [pscustomobject]@{ remote = $remote; verdict = $verdict; local = $local; public = $pub }
+        return [pscustomobject]@{ remote = $remote; verdict = $verdict; local = $local; public = $pub; mode = $mode }
     } catch { return $null }
 }
 
+function Get-WebRTCNote {
+    param($Proxy, $Result)
+    if ($Result -and $Result.mode -eq 'proxy') { return 'WebRTC 经所选代理检测，结果对应代理出口。' }
+    if ($Proxy -and $Proxy.User) { return '代理需要用户名密码，浏览器命令无法携带该凭据，WebRTC 未测。' }
+    if ($Proxy) { return 'WebRTC 未测到：本机没有 Chrome 或 Edge，或页面加载失败；该项需要浏览器。' }
+    if ($Result) { return 'WebRTC 反映本机浏览器环境，用于判断本机是否存在 STUN 直连。' }
+    return 'WebRTC 未测到：本机没有 Chrome 或 Edge，或页面加载失败。'
+}
+
 function Measure-DirectTcp {
-    param([string]$Target, [int]$Port, [int]$TimeoutMs = 3000)
-    $c = New-Object Net.Sockets.TcpClient
+    param([string]$Target, [int]$Port, [int]$TimeoutMs = 3000, [string]$Family = '')
+    # .NET 的 TcpClient() 默认只有 IPv4 socket，纯 AAAA 目标会直接连不上。
+    $familyName = 'InterNetwork'
+    if ($Family -eq 'IPv6') { $familyName = 'InterNetworkV6' }
+    elseif (-not $Family) {
+        $lit = $null
+        if ([Net.IPAddress]::TryParse($Target, [ref]$lit) -and $lit.AddressFamily -eq 'InterNetworkV6') { $familyName = 'InterNetworkV6' }
+    }
+    $c = New-Object Net.Sockets.TcpClient([Net.Sockets.AddressFamily]::$familyName)
     $sw = [Diagnostics.Stopwatch]::StartNew()
     try {
         $ar = $c.BeginConnect($Target, $Port, $null, $null)
@@ -805,6 +843,18 @@ function Measure-DirectTcp {
         $c.EndConnect($ar); $sw.Stop()
         return [int]$sw.ElapsedMilliseconds
     } catch { return $null } finally { $c.Close() }
+}
+
+function Measure-TargetTcp {
+    # IPv6 报告先把目标解析成 AAAA 再连，代理模式下用 IPv6 字面量走 ATYP=4。
+    param([string]$Target, [int]$Port, $Proxy, [string]$Family = 'IPv4', [int]$TimeoutMs = 3000)
+    $hostName = $Target
+    if ($Family -eq 'IPv6') {
+        $hostName = Resolve-Address -Name $Target -Family 'IPv6' -TimeoutSec 3
+        if (-not $hostName) { return $null }
+    }
+    if ($Proxy) { return (Measure-Socks5Tcp -Sock $Proxy -Target $hostName -Port $Port -TimeoutMs $TimeoutMs) }
+    return (Measure-DirectTcp -Target $hostName -Port $Port -TimeoutMs $TimeoutMs -Family $Family)
 }
 function Get-SharedUsers {
     param($Proxy, [string]$ip)
@@ -828,16 +878,18 @@ function Get-SharedUsers {
 }
 
 function Get-Grid {
-    param($Proxy)
+    param($Proxy, [string]$Family = 'IPv4')
     $grid = @()
     $i = 0
+    # 同一组探测域名的 v4 / v6 变体，按报告协议选择。
+    $suffix = if ($Family -eq 'IPv6') { 'v6' } else { 'v4' }
     foreach ($p in $PROVS) {
         $i++
-        Write-Host ("   探测 {0}/{1} {2}`r" -f $i, $PROVS.Count, $p.s) -NoNewline
+        Write-Host ("   探测 {0}/{1} {2} {3}`r" -f $i, $PROVS.Count, $p.s, $suffix) -NoNewline
         $vals = @()
         foreach ($isp in @('ct', 'cu', 'cm')) {
-            $h = ("{0}-{1}-v4.ip.zstaticcdn.com" -f $p.c, $isp)
-            $vals += , $(if ($Proxy) { Measure-Socks5Tcp -Sock $Proxy -Target $h -Port 80 -TimeoutMs 3000 } else { Measure-DirectTcp -Target $h -Port 80 -TimeoutMs 3000 })
+            $h = ("{0}-{1}-{2}.ip.zstaticcdn.com" -f $p.c, $isp, $suffix)
+            $vals += , (Measure-TargetTcp -Target $h -Port 80 -Proxy $Proxy -Family $Family -TimeoutMs 3000)
         }
         $grid += @{ s = $p.s; v = $vals }
     }
@@ -1128,7 +1180,9 @@ function Build-Html {
         }
         [void]$sb.Append("</div><div class='kv mail-kv'>")
         if ($postal) {
-            [void]$sb.Append("<div><span>25 端口</span><span>$(if ($postal.localPort25) { '已占用' } elseif ($okMail -gt 0) { '未阻断' } else { '阻断' }) · $okMail/$totMail</span></div>")
+            $mailState = if (-not $postal.mxTested) { "未测（无 $($C.family) 邮件目标）" } elseif ($postal.localPort25) { '已占用' } elseif ($okMail -gt 0) { '未阻断' } else { '阻断' }
+            $mailCount = if ($postal.mxTested) { " · $okMail/$totMail" } else { '' }
+            [void]$sb.Append("<div><span>25 端口</span><span>$mailState$mailCount</span></div>")
             if ($postal.dnsbl) {
                 [void]$sb.Append("<div><span>DNSBL $($postal.dnsbl.total) 库</span><span>$($postal.dnsbl.clean) 正常 · <span style='color:var(--red)'>$($postal.dnsbl.other) 标记</span> · <span style='color:var(--red)'>$($postal.dnsbl.listed) 黑名单</span></span></div>")
             }
@@ -1149,11 +1203,14 @@ function Build-Html {
             }
             [void]$sb.Append("<div class='lp'><span class='n'>DNS（去重 $($dnsCountries.Count) 国 / $dnsIps IP）</span>$tag</div>")
         } else { [void]$sb.Append("<div class='lp'><span class='n'>DNS</span><span class='tag t-warn'>未测</span></div>") }
-        if ($C.mode -eq 'node' -and $C.proxyUsed) {
-            [void]$sb.Append("<div class='lp'><span class='n'>WebRTC</span><span class='tag t-warn'>不适用</span></div>")
-        } elseif ($C.wr) {
-            $wtag = if ($C.wr.verdict -eq 'No Leak') { "<span class='tag t-ok'>未泄露</span>" } else { "<span class='tag t-bad'>有泄露</span>" }
-            [void]$sb.Append("<div class='lp'><span class='n'>WebRTC</span>$wtag</div>")
+        if ($C.wr) {
+            $wlabel = if ($C.wr.mode -eq 'proxy') { 'WebRTC（经节点）' } else { 'WebRTC（本机）' }
+            $wtag = if ($C.wr.verdict -eq 'No Leak') { "<span class='tag t-ok'>未泄露</span>" }
+            elseif ($C.wr.verdict -eq 'Leak') { "<span class='tag t-bad'>有泄露</span>" }
+            else { "<span class='tag t-warn'>未知</span>" }
+            [void]$sb.Append("<div class='lp'><span class='n'>$wlabel</span>$wtag</div>")
+        } elseif ($C.mode -eq 'node' -and $C.proxyUsed) {
+            [void]$sb.Append("<div class='lp'><span class='n'>WebRTC</span><span class='tag t-warn'>代理需认证，未测</span></div>")
         } else { [void]$sb.Append("<div class='lp'><span class='n'>WebRTC</span><span class='tag t-warn'>未测</span></div>") }
         [void]$sb.Append("<div class='lp'><span class='n'>本次出口</span><span class='tag t-ok'>$($C.family)</span></div>")
         [void]$sb.Append("</div>")
@@ -1468,8 +1525,13 @@ function Write-IPReport {
     Write-Host '六、邮局连通性及黑名单检测'
     if ($Postal) {
         $okCnt = @($Postal.services | Where-Object { $_.ok }).Count
-        KV '本地25端口出站：' $(if ($Postal.localPort25) { '已占用' } elseif ($okCnt -gt 0) { '未阻断' } else { '阻断' })
-        KV '通信：' $(if ($okCnt -gt 0) { "远端25端口可达（$okCnt/$($Postal.services.Count) 家邮件服务可连）" } else { '远端25端口不可达' })
+        if ($Postal.mxTested) {
+            KV '本地25端口出站：' $(if ($Postal.localPort25) { '已占用' } elseif ($okCnt -gt 0) { '未阻断' } else { '阻断' })
+            KV '通信：' $(if ($okCnt -gt 0) { "远端25端口可达（$okCnt/$($Postal.services.Count) 家邮件服务可连）" } else { '远端25端口不可达' })
+        } else {
+            KV '本地25端口出站：' '未测'
+            KV '通信：' ("未测（$($Postal.family) 没有可用的邮件目标）")
+        }
         if ($Postal.dnsbl) {
             KV 'IP地址黑名单数据库：' ('有效 {0}   正常 {1}   已标记 {2}   黑名单 {3}' -f $Postal.dnsbl.total, $Postal.dnsbl.clean, $Postal.dnsbl.other, $Postal.dnsbl.listed)
         }
@@ -1539,9 +1601,12 @@ function Write-LeakReport {
         Write-Host ('DNS 泄露：{0}（解析器 {1} 个）' -f $v, @($Leak.resolvers).Count)
         $rk = 0; foreach ($r in $Leak.resolvers) { if ($rk -ge 6) { break }; Write-Host ('   {0}  {1}  {2}' -f (Format-PrivateAddress $r.ip), $r.country_name, $r.asn); $rk++ }; if (@($Leak.resolvers).Count -gt 6) { Write-Host ('   … 共 {0} 个' -f @($Leak.resolvers).Count) }
     } else { Write-Host 'DNS 泄露：未测到' }
-    if ($WebRTC) { Write-Host ('WebRTC ：{0}（Remote {1} / Local {2}）' -f $WebRTC.verdict, (Format-PrivateAddress $WebRTC.remote), (Format-PrivateAddress $WebRTC.local)) }
+    if ($WebRTC) {
+        $wtxt = if ($WebRTC.mode -eq 'proxy') { '经节点' } else { '本机' }
+        Write-Host ('WebRTC ：{0}（{1} · Remote {2} / Local {3}）' -f $WebRTC.verdict, $wtxt, (Format-PrivateAddress $WebRTC.remote), (Format-PrivateAddress $WebRTC.local))
+    }
     elseif ($IsLocal) { Write-Host 'WebRTC ：未测到（无浏览器或页面失败）' }
-    else { Write-Host 'WebRTC ：不适用（经代理走 UDP 会绕过代理，不测）' }
+    else { Write-Host 'WebRTC ：未测（代理需认证，或本机没有浏览器）' }
     Write-Host ('=' * 72)
     Write-Host ''
 }
@@ -1575,13 +1640,34 @@ function Resolve-Doh {
     return $null
 }
 
+function Resolve-Address {
+    # 按协议取第一条地址，用于 IPv6 报告里的 MX / 测速目标。
+    param([string]$Name, [string]$Family = 'IPv4', [int]$TimeoutSec = 4)
+    $type = if ($Family -eq 'IPv6') { 'AAAA' } else { 'A' }
+    $want = if ($Family -eq 'IPv6') { 'InterNetworkV6' } else { 'InterNetwork' }
+    try {
+        $doh = Resolve-Doh -Name $Name -Type $type -TimeoutSec $TimeoutSec
+        if (-not $doh -or @($doh.Answers).Count -eq 0) { return $null }
+        foreach ($raw in @($doh.Answers)) {
+            $parsed = $null
+            if (-not [Net.IPAddress]::TryParse(([string]$raw).Trim(), [ref]$parsed)) { continue }
+            if ($parsed.IsIPv4MappedToIPv6) { $parsed = $parsed.MapToIPv4() }
+            if ($parsed.AddressFamily.ToString() -eq $want) { return $parsed.ToString() }
+        }
+    } catch { }
+    return $null
+}
+
 function Test-Postal {
-    param([string]$ip, $Proxy)
-    $out = [ordered]@{ localPort25 = $false; services = @(); dnsbl = $null }
+    param([string]$ip, $Proxy, [string]$Family = 'IPv4')
+    # mxTested=$false 表示该协议下没有可解析的邮件目标，报告按未测展示，不记作阻断。
+    $out = [ordered]@{ family = $Family; localPort25 = $false; services = @(); dnsbl = $null; mxTested = $false }
     try { $out.localPort25 = [bool](Get-NetTCPConnection -LocalPort 25 -ErrorAction SilentlyContinue) } catch { }
     $svc = [ordered]@{ Gmail = 'gmail.com'; Outlook = 'outlook.com'; Yahoo = 'yahoo.com'; Apple = 'me.com'
         MailRU = 'mail.ru'; AOL = 'aol.com'; GMX = 'gmx.com'; MailCOM = 'mail.com'
         '163' = '163.com'; Sohu = 'sohu.com'; Sina = 'sina.com'; QQ = 'qq.com' }
+    $tested = @()
+    $anyTarget = $false
     foreach ($n in $svc.Keys) {
         $dom = $svc[$n]
         $mxs = @()
@@ -1597,15 +1683,23 @@ function Test-Postal {
         if ($mxs.Count -eq 0) { $mxs = @($dom) }
         $ok = $false; $banner = ''
         foreach ($mx in $mxs) {
+            # IPv6 报告按 AAAA 取目标，避免把 IPv4 的连接结果算成 IPv6 结论。
+            $target = $mx
+            if ($Family -eq 'IPv6') {
+                $target = Resolve-Address -Name $mx -Family 'IPv6' -TimeoutSec 4
+                if (-not $target) { continue }
+            }
+            $anyTarget = $true
             if ($Proxy) {
-                $rtt = Measure-Socks5Tcp -Sock $Proxy -Target $mx -Port 25 -TimeoutMs 3000
+                $rtt = Measure-Socks5Tcp -Sock $Proxy -Target $target -Port 25 -TimeoutMs 3000
                 if ($null -ne $rtt) { $ok = $true; $banner = 'CONNECT ok' }
                 if ($ok) { break }
                 continue
             }
             try {
-                $c = New-Object Net.Sockets.TcpClient
-                $ar = $c.BeginConnect($mx, 25, $null, $null)
+                $familyName = if ($Family -eq 'IPv6') { 'InterNetworkV6' } else { 'InterNetwork' }
+                $c = New-Object Net.Sockets.TcpClient([Net.Sockets.AddressFamily]::$familyName)
+                $ar = $c.BeginConnect($target, 25, $null, $null)
                 if ($ar.AsyncWaitHandle.WaitOne(3000)) {
                     $c.EndConnect($ar)
                     $s = $c.GetStream(); $s.ReadTimeout = 3000
@@ -1620,14 +1714,33 @@ function Test-Postal {
             } catch { }
             if ($ok) { break }
         }
-        $out.services += [pscustomobject]@{ name = $n; domain = $dom; ok = $ok; banner = $banner }
+        $tested += [pscustomobject]@{ name = $n; domain = $dom; ok = $ok; banner = $banner }
     }
+    if ($anyTarget) { $out.mxTested = $true; $out.services = $tested }
     # DNSBL：DoH 并发查询（绕开本机 DNS 对 NXDOMAIN 的长超时）
     if (-not $CurlPath) { return $out }
     $listTxt = Invoke-Curl 'https://raw.githubusercontent.com/xykt/IPQuality/main/ref/dnsbl.list' -Timeout 20
     if ($listTxt) {
         $zones = @($listTxt -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^#' })
-        $rev = (($ip -split '\.')[3..0]) -join '.'
+        if ($Family -eq 'IPv6') {
+            # IPv6 黑名单查询用 ip6.arpa：16 字节展开成 32 个十六进制 nibble 后反序。
+            $rev = $null
+            $parsed = $null
+            if ([Net.IPAddress]::TryParse($ip, [ref]$parsed)) {
+                if ($parsed.IsIPv4MappedToIPv6) { $parsed = $parsed.MapToIPv4() }
+                if ($parsed.AddressFamily -eq 'InterNetworkV6') {
+                    $hex = -join ($parsed.GetAddressBytes() | ForEach-Object { $_.ToString('x2') })
+                    $nibbles = New-Object 'System.Collections.Generic.List[string]'
+                    for ($k = $hex.Length - 1; $k -ge 0; $k--) { $nibbles.Add([string]$hex[$k]) }
+                    $rev = ($nibbles -join '.')
+                } else {
+                    $rev = (($parsed.ToString() -split '\.')[3..0]) -join '.'
+                }
+            }
+            if (-not $rev) { return $out }
+        } else {
+            $rev = (($ip -split '\.')[3..0]) -join '.'
+        }
         $queries = $zones | ForEach-Object { @{ Name = "$rev.$_"; Client = $CurlPath } }
         # RunspacePool 在两版 PowerShell 都可用，并发数取执行机器的逻辑处理器数量。
         $lookup = {
@@ -1701,14 +1814,8 @@ function Build-Context {
         badges = @(); stats = @(); cards = @(); score = $null; grade = '—'; subs = $null
     }
 
-    if (-not $isV4) {
-        if ($Sections -contains 'IPQuality') { $ctx.notes += '当前邮局与 DNS 黑名单检测仅支持 IPv4，已跳过。' }
-        if ($Sections -contains 'NetQuality') { $ctx.notes += '三网延迟目标仅支持 IPv4，已跳过。' }
-    }
     if ($Proxy -or -not $CurlPath) {
         $ctx.notes += '出口地址和归属按所选协议区分。流媒体、DNS 和测速的连接协议由代理或系统决定。'
-    } elseif ($Sections -contains 'Leak') {
-        $ctx.notes += 'WebRTC 反映本机浏览器环境，不区分出口协议。'
     }
     foreach ($note in $ctx.notes) { Write-Host "  $note" -ForegroundColor DarkGray }
     $risk = $null; $svc = $null; $leak = $null; $shared = $null; $postal = $null
@@ -1716,10 +1823,13 @@ function Build-Context {
     if ($Sections -contains 'IPQuality') {
         $risk = Get-Risk -Proxy $Proxy -ip $id.ip -id $id
         Step '风险评分'
-        if ($isV4) {
-            $postal = Test-Postal -ip $id.ip -Proxy $Proxy
-            Step '邮局检测'
-        } else { Step '跳过邮局检测' }
+        $postal = Test-Postal -ip $id.ip -Proxy $Proxy -Family $Family
+        Step '邮局检测'
+        if (-not $postal.mxTested) {
+            $note = "本份 $Family 报告没有可用的 MX 记录，25 端口按未测计，DNS 黑名单不受影响。"
+            $ctx.notes += $note
+            Write-Host "  $note" -ForegroundColor DarkGray
+        }
         $svc = Get-Streaming -Proxy $Proxy -Family $Family -useCC $(if ($id.useCC) { $id.useCC } else { $id.country })
         $shared = Get-SharedUsers -Proxy $Proxy -ip $id.ip
         Step '流媒体解锁'
@@ -1728,17 +1838,21 @@ function Build-Context {
     if ($Sections -contains 'Leak') {
         $leak = Get-DnsLeak -Proxy $Proxy -exitAsnNum $id.asnNum -Family $Family
         Step 'DNS 泄露'
-        if (-not $Proxy) {
-            $wr = Get-WebRTC
-            Step 'WebRTC'
-        }
+        $wr = Get-WebRTC -Proxy $Proxy
+        $wrNote = Get-WebRTCNote -Proxy $Proxy -Result $wr
+        if ($wrNote) { $ctx.notes += $wrNote; Write-Host "  $wrNote" -ForegroundColor DarkGray }
+        Step 'WebRTC'
         if ($NoImage) { Write-LeakReport -Leak $leak -Family $Family -WebRTC $wr -IsLocal (-not $Proxy) }
     }
     if ($Sections -contains 'NetQuality') {
-        if ($isV4) {
-            $grid = Get-Grid -Proxy $Proxy
-            Step '三网延迟'
-        } else { Step '跳过三网延迟' }
+        $grid = Get-Grid -Proxy $Proxy -Family $Family
+        Step '三网延迟'
+        $latValues = @($grid | ForEach-Object { $_.v } | Where-Object { $null -ne $_ })
+        if ($latValues.Count -eq 0) {
+            $note = "本份 $Family 报告未能连通三网测速目标，延迟按未测计。"
+            $ctx.notes += $note
+            Write-Host "  $note" -ForegroundColor DarkGray
+        }
         $apb = Get-JsonC "$API/${ip}?db=ipapi" -Proxy $Proxy -NoFollow
         if (-not $apb) {
             $rp = Get-JsonC "https://stat.ripe.net/data/prefix-overview/data.json?resource=$ip" -Proxy $Proxy -Timeout 15
@@ -1812,16 +1926,16 @@ function Build-Context {
         }
     }
 
-    # 5) 邮局 5
+    # 5) 邮局 5（未测协议按 2.5 基准，不按阻断计）
     $mailScore = 2.5
-    if ($postal) {
+    if ($postal -and $postal.mxTested) {
         $mailScore = 0
         if ($totMail -gt 0) { $mailScore += [Math]::Round(3 * $okMail / $totMail) }
-        if ($postal.dnsbl) {
-            if ($postal.dnsbl.listed -gt 0) { $mailScore += 0 }
-            elseif ($postal.dnsbl.other -gt 0) { $mailScore += 1 }
-            else { $mailScore += 2 }
-        }
+    }
+    if ($postal -and $postal.dnsbl) {
+        if ($postal.dnsbl.listed -gt 0) { $mailScore += 0 }
+        elseif ($postal.dnsbl.other -gt 0) { $mailScore += 1 }
+        else { $mailScore += 2 }
     }
     $mailScore = [int][Math]::Round($mailScore)
 
@@ -1830,7 +1944,10 @@ function Build-Context {
     $ctx.subs = [ordered]@{ purity = [int]$purity; leak = [int]$leakScore; unlock = [int]$unlockScore; latency = [int]$latScore; mail = [int]$mailScore }
     $ctx.score = $total
     $ctx.grade = $grade
-    $rating = if ($isV4 -and $Sections -contains 'IPQuality' -and $Sections -contains 'NetQuality' -and $Sections -contains 'Leak') { '综合评级' } else { '部分检测 · 估分' }
+    $fullScope = ($Sections -contains 'IPQuality') -and ($Sections -contains 'NetQuality') -and ($Sections -contains 'Leak')
+    $mailKnown = [bool]($postal -and $postal.mxTested)
+    $latKnown = [bool]($grid -and @($grid | ForEach-Object { $_.v } | Where-Object { $null -ne $_ }).Count -gt 0)
+    $rating = if ($fullScope -and ($isV4 -or ($mailKnown -and $latKnown))) { '综合评级' } else { '部分检测 · 估分' }
     $ctx.stats = @(@{ k = $rating; v = $grade; d = "$total/100" })
     return $ctx
 }
