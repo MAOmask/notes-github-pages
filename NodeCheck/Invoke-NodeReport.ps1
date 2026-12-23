@@ -1629,12 +1629,12 @@ function Test-Postal {
         $zones = @($listTxt -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^#' })
         $rev = (($ip -split '\.')[3..0]) -join '.'
         $queries = $zones | ForEach-Object { @{ Name = "$rev.$_"; Client = $CurlPath } }
+        # RunspacePool 在两版 PowerShell 都可用，并发数取执行机器的逻辑处理器数量。
         $lookup = {
-            $q = $_.Name
-            $client = $_.Client
-            $u = "https://cloudflare-dns.com/dns-query?name=$([uri]::EscapeDataString($q))&type=A"
+            param($Name, $Client)
+            $u = "https://cloudflare-dns.com/dns-query?name=$([uri]::EscapeDataString($Name))&type=A"
             try {
-                $raw = & $client -q -s --max-time 3 -H 'accept: application/dns-json' $u 2>$null
+                $raw = & $Client -q -s --max-time 3 -H 'accept: application/dns-json' $u 2>$null
                 if (-not $raw) { return 'clean' }
                 $j = ($raw -join '') | ConvertFrom-Json
                 if ($null -eq $j -or $j.Status -ne 0) { return 'clean' }
@@ -1645,11 +1645,25 @@ function Test-Postal {
                 return 'clean'
             } catch { return 'clean' }
         }
-        if ($PSVersionTable.PSVersion.Major -ge 7) {
-            $res = $queries | ForEach-Object -Parallel $lookup -ThrottleLimit 24
-        } else {
-            Write-Host "  正在逐项查询 $($zones.Count) 个 DNS 黑名单库，请稍候。"
-            $res = $queries | ForEach-Object -Process $lookup
+        $throttle = [Math]::Max(1, [Math]::Min($queries.Count, [Environment]::ProcessorCount))
+        Write-Host "  正在并发查询 $($zones.Count) 个 DNS 黑名单库（并发 $throttle），请稍候。"
+        $res = @()
+        $pool = [runspacefactory]::CreateRunspacePool(1, $throttle)
+        $pool.Open()
+        $pendingJobs = New-Object System.Collections.Generic.List[object]
+        try {
+            foreach ($q in $queries) {
+                $ps = [powershell]::Create()
+                $ps.RunspacePool = $pool
+                [void]$ps.AddScript($lookup).AddArgument($q.Name).AddArgument($q.Client)
+                $pendingJobs.Add([pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke() })
+            }
+            $res = @(foreach ($job in $pendingJobs) {
+                try { $job.PS.EndInvoke($job.Handle) } catch { 'clean' } finally { $job.PS.Dispose() }
+            })
+        } finally {
+            $pool.Close()
+            $pool.Dispose()
         }
         $out.dnsbl = [pscustomobject]@{
             total = $zones.Count
