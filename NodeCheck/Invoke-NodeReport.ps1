@@ -901,24 +901,9 @@ function Invoke-WebRtcProbe {
     return [pscustomobject]@{ remote = (Format-IPText $remote); public = (Format-IPText $public); local = $local; page = $page }
 }
 
-function Compare-WebRtcRoute {
-    # SOCKS5 不转发 UDP：W 等于本机出口就是泄露，等于代理出口才算走通。
-    param([string]$WebRtcIP, [string]$ProxyIP, [string]$LocalIP, [switch]$HasProxy)
-    if (-not $WebRtcIP) { return 'nodata' }
-    $w = Format-IPText $WebRtcIP; $p = Format-IPText $ProxyIP; $l = Format-IPText $LocalIP
-    if (-not $HasProxy) {
-        if ($l -and $w -ceq $l) { return 'safe' }
-        return 'unknown'
-    }
-    if ($p -and $l -and $p -ceq $l) { return 'indeterminate' }
-    if ($p -and $w -ceq $p) { return 'safe' }
-    if ($l -and $w -ceq $l) { return 'leak' }
-    return 'unknown'
-}
-
 function Get-WebRTC {
-    # 有节点且无需认证时让浏览器走 SOCKS5；SOCKS5 不带 UDP，所以同时取本机出口做比对。
-    param($Proxy, [string]$ExitIP = '', [string]$Family = 'IPv4')
+    # 只回传观测到的地址，不做泄露判断；有节点且无需认证时让浏览器走 SOCKS5。
+    param($Proxy)
     $browser = @(
         "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
         "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
@@ -935,26 +920,7 @@ function Get-WebRTC {
     try {
         $probe = Invoke-WebRtcProbe -Browser $browser -ProxyArg $proxyArg -WorkRoot $work
         if (-not $probe) { return $null }
-        $localEgress = $ExitIP
-        $localKnown = $true
-        if ($Proxy) {
-            $url = if ($Family -eq 'IPv6') { 'https://api6.ipify.org' } else { 'https://api.ipify.org' }
-            $raw = Invoke-Curl -Url $url -Timeout 15
-            if ($raw) { $localEgress = Format-IPText $raw } else { $localKnown = $false }
-        }
-        # 本机没有同协议出口时无法比对，不能当成“同机代理”。
-        $verdict = if ($Proxy -and -not $localKnown) { 'nocompare' } else {
-            Compare-WebRtcRoute -WebRtcIP $probe.public -ProxyIP $ExitIP -LocalIP $localEgress -HasProxy:([bool]$Proxy)
-        }
-        $forced = $null
-        if ($Proxy) { $forced = Invoke-WebRtcProbe -Browser $browser -ProxyArg $proxyArg -ForceNoUdp -WorkRoot $work }
-        return [pscustomobject]@{
-            mode = $mode; verdict = $verdict; page = $probe.page
-            remote = $probe.remote; public = $probe.public; local = $probe.local
-            exitIP = (Format-IPText $ExitIP); localEgress = (Format-IPText $localEgress)
-            localKnown = $localKnown
-            forcedPublic = $(if ($forced) { Format-IPText $forced.public } else { '' })
-        }
+        return [pscustomobject]@{ mode = $mode; public = $probe.public; local = $probe.local; remote = $probe.remote }
     } catch { return $null }
 }
 
@@ -962,13 +928,8 @@ function Get-WebRTCNote {
     param($Proxy, $Result)
     if ($Proxy -and $Proxy.User) { return '代理需要用户名密码，浏览器命令无法携带该凭据，WebRTC 未测。' }
     if (-not $Result) { return 'WebRTC 未测到：本机没有 Chrome 或 Edge，或页面加载失败。' }
-    if ($Result.mode -eq 'local') { return 'WebRTC 反映本机浏览器环境，用于判断本机是否存在 STUN 直连。' }
-    if ($Result.verdict -eq 'indeterminate') { return '浏览器与代理在同一出口，WebRTC 无法区分是否绕过代理，未给结论。' }
-    if ($Result.verdict -eq 'leak') { return 'WebRTC 显示本机真实地址：SOCKS5 不转发 UDP，浏览器挂节点时仍会泄露本机出口。' }
-    if ($Result.verdict -eq 'safe') { return 'WebRTC 公共地址与节点出口一致，本次未观察到 UDP 旁路。' }
-    if ($Result.verdict -eq 'nodata') { return 'WebRTC 没有可用的 STUN 结果，可能是浏览器禁用了非代理 UDP。' }
-    if ($Result.verdict -eq 'nocompare') { return '本机没有同协议出口，WebRTC 无法与本机地址比对，只记录观测值。' }
-    return 'WebRTC 结果与本机出口、节点出口都不一致，无法归类。'
+    if ($Result.mode -eq 'local') { return 'WebRTC 地址为本机浏览器直连时观测到的结果。' }
+    return 'WebRTC 地址为浏览器挂该节点时的观测结果，可对照上面的出口自行判断。'
 }
 
 function Measure-DirectTcp {
@@ -1349,20 +1310,9 @@ function Build-Html {
             [void]$sb.Append("<div class='lp'><span class='n'>DNS（去重 $($dnsCountries.Count) 国 / $dnsIps IP）</span>$tag</div>")
         } else { [void]$sb.Append("<div class='lp'><span class='n'>DNS</span><span class='tag t-warn'>未测</span></div>") }
         if ($C.wr) {
-            $wlabel = if ($C.wr.mode -eq 'proxy') { 'WebRTC（浏览器挂节点时）' } else { 'WebRTC（本机）' }
-            $wtag = switch ($C.wr.verdict) {
-                'leak' { "<span class='tag t-bad'>本机 IP 泄露</span>" }
-                'safe' { "<span class='tag t-ok'>未泄露</span>" }
-                'indeterminate' { "<span class='tag t-warn'>同机代理，无法区分</span>" }
-                'nodata' { "<span class='tag t-warn'>无 STUN 结果</span>" }
-                'nocompare' { "<span class='tag t-warn'>本机无同协议出口</span>" }
-                default { "<span class='tag t-warn'>未知</span>" }
-            }
-            [void]$sb.Append("<div class='lp'><span class='n'>$wlabel</span>$wtag</div>")
-            if ($C.wr.mode -eq 'proxy' -and $C.wr.forcedPublic) {
-                $ftag = if ($C.wr.forcedPublic -eq $C.wr.exitIP) { "<span class='tag t-ok'>已禁用旁路</span>" } else { "<span class='tag t-warn'>仍取到 $(Esc (Format-PrivateAddress $C.wr.forcedPublic))</span>" }
-                [void]$sb.Append("<div class='lp'><span class='n'>WebRTC（强制禁用非代理 UDP）</span>$ftag</div>")
-            }
+            $wlabel = if ($C.wr.mode -eq 'proxy') { 'WebRTC（挂节点时）' } else { 'WebRTC（本机）' }
+            $wip = if ($C.wr.public) { Esc (Format-PrivateAddress $C.wr.public) } else { '未测到' }
+            [void]$sb.Append("<div class='lp'><span class='n'>$wlabel</span><span class='tag' style='background:#F6F5F1;color:var(--ink)'>$wip</span></div>")
         } elseif ($C.mode -eq 'node' -and $C.proxyUsed) {
             [void]$sb.Append("<div class='lp'><span class='n'>WebRTC</span><span class='tag t-warn'>代理需认证，未测</span></div>")
         } else { [void]$sb.Append("<div class='lp'><span class='n'>WebRTC</span><span class='tag t-warn'>未测</span></div>") }
@@ -1756,19 +1706,9 @@ function Write-LeakReport {
         $rk = 0; foreach ($r in $Leak.resolvers) { if ($rk -ge 6) { break }; Write-Host ('   {0}  {1}  {2}' -f (Format-PrivateAddress $r.ip), $r.country_name, $r.asn); $rk++ }; if (@($Leak.resolvers).Count -gt 6) { Write-Host ('   … 共 {0} 个' -f @($Leak.resolvers).Count) }
     } else { Write-Host 'DNS 泄露：未测到' }
     if ($WebRTC) {
-        $map = @{
-            leak = '本机 IP 泄露'; safe = '未泄露'; indeterminate = '同机代理，无法区分'
-            nodata = '无 STUN 结果'; unknown = '无法归类'; nocompare = '本机无同协议出口'
-        }
-        $vtxt = if ($map.ContainsKey([string]$WebRTC.verdict)) { $map[[string]$WebRTC.verdict] } else { [string]$WebRTC.verdict }
-        $wtxt = if ($WebRTC.mode -eq 'proxy') { '浏览器挂节点时' } else { '本机' }
-        Write-Host ('WebRTC ：{0}（{1}）' -f $vtxt, $wtxt)
-        $leTxt = if ($WebRTC.localKnown) { Format-PrivateAddress $WebRTC.localEgress } else { '未取到' }
-        Write-Host ('           WebRTC 公网 {0} · 节点出口 {1} · 本机出口 {2}' -f
-            (Format-PrivateAddress $WebRTC.public), (Format-PrivateAddress $WebRTC.exitIP), $leTxt)
-        if ($WebRTC.mode -eq 'proxy' -and $WebRTC.forcedPublic) {
-            Write-Host ('           强制禁用非代理 UDP：{0}' -f (Format-PrivateAddress $WebRTC.forcedPublic))
-        }
+        $wtxt = if ($WebRTC.mode -eq 'proxy') { '挂节点时' } else { '本机' }
+        $wip = if ($WebRTC.public) { Format-PrivateAddress $WebRTC.public } else { '未测到' }
+        Write-Host ('WebRTC ：{0}（{1}）' -f $wip, $wtxt)
     }
     elseif ($IsLocal) { Write-Host 'WebRTC ：未测到（无浏览器或页面失败）' }
     else { Write-Host 'WebRTC ：未测（代理需认证，或本机没有浏览器）' }
@@ -2009,7 +1949,7 @@ function Build-Context {
     if ($Sections -contains 'Leak') {
         $leak = Get-DnsLeak -Proxy $Proxy -exitAsnNum $id.asnNum -Family $Family
         Step 'DNS 泄露'
-        $wr = Get-WebRTC -Proxy $Proxy -ExitIP $id.ip -Family $Family
+        $wr = Get-WebRTC -Proxy $Proxy
         $wrNote = Get-WebRTCNote -Proxy $Proxy -Result $wr
         if ($wrNote) { $ctx.notes += $wrNote; Write-Host "  $wrNote" -ForegroundColor DarkGray }
         Step 'WebRTC'
@@ -2088,7 +2028,6 @@ function Build-Context {
             default { $leakScore = 13 }
         }
     } else { $leakScore = 18 }
-    if ($wr -and $wr.verdict -eq 'leak') { $leakScore -= 10 }
     if ($leakScore -lt 0) { $leakScore = 0 }
 
     # 3) 解锁 20
